@@ -18,6 +18,77 @@
 #include "cabac_context_model.h"
 #include "full_loop.h"
 
+// The simple RDOQ pass visits each AC position once. Its two reconstruction
+// errors are independent of scan order and of the evolving entropy contexts.
+static AOM_FORCE_INLINE __m256i rdoq_square(__m256i errors, int weighted) {
+    __m256i sq = _mm256_mul_epu32(errors, errors);
+    if (weighted) {
+        sq = _mm256_srli_epi64(_mm256_add_epi64(sq, _mm256_set1_epi64x(1 << (2 * AOM_QM_BITS - 1))), 2 * AOM_QM_BITS);
+    }
+    return sq;
+}
+
+static AOM_FORCE_INLINE void rdoq_deltas(const TranLow* tcoeff, const TranLow* qcoeff, const TranLow* dqcoeff,
+                                         const QmVal* qm, const QmVal* iqm, int ac_dequant, int shift, int count,
+                                         int64_t* delta) {
+    assert(count % 8 == 0);
+    const __m256i ac    = _mm256_set1_epi32(ac_dequant);
+    const __m128i scale = _mm_cvtsi32_si128(shift);
+    for (int i = 0; i < count; i += 8) {
+        const __m256i orig  = _mm256_abs_epi32(yy_loadu_256(tcoeff + i));
+        const __m256i recon = _mm256_abs_epi32(yy_loadu_256(dqcoeff + i));
+        __m256i       step  = ac;
+        if (iqm) {
+            const __m256i iw = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)(iqm + i)));
+            step             = _mm256_srli_epi32(
+                _mm256_add_epi32(_mm256_mullo_epi32(iw, ac), _mm256_set1_epi32(1 << (AOM_QM_BITS - 1))), AOM_QM_BITS);
+        }
+        const __m256i qabs      = _mm256_abs_epi32(yy_loadu_256(qcoeff + i));
+        const __m256i low_level = _mm256_max_epi32(_mm256_sub_epi32(qabs, _mm256_set1_epi32(1)),
+                                                   _mm256_setzero_si256());
+        const __m256i low       = _mm256_srl_epi32(_mm256_mullo_epi32(low_level, step), scale);
+        __m256i       cur_err   = _mm256_sll_epi32(_mm256_abs_epi32(_mm256_sub_epi32(orig, recon)), scale);
+        __m256i       low_err   = _mm256_sll_epi32(_mm256_abs_epi32(_mm256_sub_epi32(orig, low)), scale);
+        if (qm) {
+            const __m256i wt = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)(qm + i)));
+            cur_err          = _mm256_mullo_epi32(cur_err, wt);
+            low_err          = _mm256_mullo_epi32(low_err, wt);
+        }
+        const __m256i even = _mm256_sub_epi64(rdoq_square(cur_err, qm != NULL), rdoq_square(low_err, qm != NULL));
+        const __m256i odd  = _mm256_sub_epi64(rdoq_square(_mm256_srli_epi64(cur_err, 32), qm != NULL),
+                                             rdoq_square(_mm256_srli_epi64(low_err, 32), qm != NULL));
+        // A coefficient already below its target magnitude cannot be lowered.
+        const __m256i disabled = _mm256_cmpgt_epi32(orig, recon);
+        const __m256i never    = _mm256_set1_epi64x(INT64_MIN);
+        const __m256i lo       = _mm256_unpacklo_epi64(even, odd);
+        const __m256i hi       = _mm256_unpackhi_epi64(even, odd);
+        const __m256i first    = _mm256_permute2x128_si256(lo, hi, 0x20);
+        const __m256i last     = _mm256_permute2x128_si256(lo, hi, 0x31);
+        yy_storeu_256(delta + i,
+                      _mm256_blendv_epi8(first, never, _mm256_cvtepi32_epi64(_mm256_castsi256_si128(disabled))));
+        yy_storeu_256(delta + i + 4,
+                      _mm256_blendv_epi8(last, never, _mm256_cvtepi32_epi64(_mm256_extracti128_si256(disabled, 1))));
+    }
+}
+
+void svt_av1_rdoq_deltas_avx2(const TranLow* tcoeff, const TranLow* qcoeff, const TranLow* dqcoeff, const QmVal* qm,
+                              const QmVal* iqm, int ac_dequant, int shift, int count, int64_t* delta) {
+    // Hoist the two matrix tests out of the coefficient loop.
+    if (qm) {
+        if (iqm) {
+            rdoq_deltas(tcoeff, qcoeff, dqcoeff, qm, iqm, ac_dequant, shift, count, delta);
+        } else {
+            rdoq_deltas(tcoeff, qcoeff, dqcoeff, qm, NULL, ac_dequant, shift, count, delta);
+        }
+    } else {
+        if (iqm) {
+            rdoq_deltas(tcoeff, qcoeff, dqcoeff, NULL, iqm, ac_dequant, shift, count, delta);
+        } else {
+            rdoq_deltas(tcoeff, qcoeff, dqcoeff, NULL, NULL, ac_dequant, shift, count, delta);
+        }
+    }
+}
+
 static INLINE __m256i txb_init_levels_avx2(const TranLow* const coeff) {
     const __m256i idx   = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
     const __m256i c0    = yy_loadu_256(coeff + 0 * 8);
@@ -211,12 +282,12 @@ static INLINE void get_4_nz_map_contexts_2d_sse2(const uint8_t* levels, const in
                                                  const ptrdiff_t* const offsets, int8_t* const coeff_contexts) {
     const int32_t stride              = 4 + TX_PAD_HOR;
     const __m128i pos_to_offset_large = _mm_set1_epi8(21);
-    __m128i       pos_to_offset = (height == 4) ? _mm_setr_epi8(0, 1, 6, 6, 1, 6, 6, 21, 6, 6, 21, 21, 6, 21, 21, 21)
-                                                : _mm_setr_epi8(0, 11, 11, 11, 11, 11, 11, 11, 6, 6, 21, 21, 6, 21, 21, 21);
-    __m128i       count;
-    __m128i       level[5];
-    int8_t*       cc  = coeff_contexts;
-    int32_t       row = height;
+    __m128i pos_to_offset = (height == 4) ? _mm_setr_epi8(0, 1, 6, 6, 1, 6, 6, 21, 6, 6, 21, 21, 6, 21, 21, 21)
+                                          : _mm_setr_epi8(0, 11, 11, 11, 11, 11, 11, 11, 6, 6, 21, 21, 6, 21, 21, 21);
+    __m128i count;
+    __m128i level[5];
+    int8_t* cc  = coeff_contexts;
+    int32_t row = height;
 
     assert(!(height % 4));
 
@@ -566,21 +637,21 @@ static INLINE void get_4_nz_map_contexts_ver_sse2(const uint8_t* levels, const i
     const int32_t stride              = 4 + TX_PAD_HOR;
     const __m128i pos_to_offset_large = _mm_set1_epi8(SIG_COEF_CONTEXTS_2D + 10);
     __m128i       pos_to_offset       = _mm_setr_epi8(SIG_COEF_CONTEXTS_2D + 0,
-                                          SIG_COEF_CONTEXTS_2D + 0,
-                                          SIG_COEF_CONTEXTS_2D + 0,
-                                          SIG_COEF_CONTEXTS_2D + 0,
-                                          SIG_COEF_CONTEXTS_2D + 5,
-                                          SIG_COEF_CONTEXTS_2D + 5,
-                                          SIG_COEF_CONTEXTS_2D + 5,
-                                          SIG_COEF_CONTEXTS_2D + 5,
-                                          SIG_COEF_CONTEXTS_2D + 10,
-                                          SIG_COEF_CONTEXTS_2D + 10,
-                                          SIG_COEF_CONTEXTS_2D + 10,
-                                          SIG_COEF_CONTEXTS_2D + 10,
-                                          SIG_COEF_CONTEXTS_2D + 10,
-                                          SIG_COEF_CONTEXTS_2D + 10,
-                                          SIG_COEF_CONTEXTS_2D + 10,
-                                          SIG_COEF_CONTEXTS_2D + 10);
+                                                      SIG_COEF_CONTEXTS_2D + 0,
+                                                      SIG_COEF_CONTEXTS_2D + 0,
+                                                      SIG_COEF_CONTEXTS_2D + 0,
+                                                      SIG_COEF_CONTEXTS_2D + 5,
+                                                      SIG_COEF_CONTEXTS_2D + 5,
+                                                      SIG_COEF_CONTEXTS_2D + 5,
+                                                      SIG_COEF_CONTEXTS_2D + 5,
+                                                      SIG_COEF_CONTEXTS_2D + 10,
+                                                      SIG_COEF_CONTEXTS_2D + 10,
+                                                      SIG_COEF_CONTEXTS_2D + 10,
+                                                      SIG_COEF_CONTEXTS_2D + 10,
+                                                      SIG_COEF_CONTEXTS_2D + 10,
+                                                      SIG_COEF_CONTEXTS_2D + 10,
+                                                      SIG_COEF_CONTEXTS_2D + 10,
+                                                      SIG_COEF_CONTEXTS_2D + 10);
     __m128i       count;
     __m128i       level[5];
     int32_t       row = height;
@@ -603,21 +674,21 @@ static INLINE void get_8_coeff_contexts_ver_avx2(const uint8_t* levels, const in
                                                  const ptrdiff_t* const offsets, int8_t* coeff_contexts) {
     const int32_t stride         = 8 + TX_PAD_HOR;
     __m128i       pos_to_off_128 = _mm_setr_epi8(SIG_COEF_CONTEXTS_2D + 0,
-                                           SIG_COEF_CONTEXTS_2D + 0,
-                                           SIG_COEF_CONTEXTS_2D + 0,
-                                           SIG_COEF_CONTEXTS_2D + 0,
-                                           SIG_COEF_CONTEXTS_2D + 0,
-                                           SIG_COEF_CONTEXTS_2D + 0,
-                                           SIG_COEF_CONTEXTS_2D + 0,
-                                           SIG_COEF_CONTEXTS_2D + 0,
-                                           SIG_COEF_CONTEXTS_2D + 5,
-                                           SIG_COEF_CONTEXTS_2D + 5,
-                                           SIG_COEF_CONTEXTS_2D + 5,
-                                           SIG_COEF_CONTEXTS_2D + 5,
-                                           SIG_COEF_CONTEXTS_2D + 5,
-                                           SIG_COEF_CONTEXTS_2D + 5,
-                                           SIG_COEF_CONTEXTS_2D + 5,
-                                           SIG_COEF_CONTEXTS_2D + 5);
+                                                 SIG_COEF_CONTEXTS_2D + 0,
+                                                 SIG_COEF_CONTEXTS_2D + 0,
+                                                 SIG_COEF_CONTEXTS_2D + 0,
+                                                 SIG_COEF_CONTEXTS_2D + 0,
+                                                 SIG_COEF_CONTEXTS_2D + 0,
+                                                 SIG_COEF_CONTEXTS_2D + 0,
+                                                 SIG_COEF_CONTEXTS_2D + 0,
+                                                 SIG_COEF_CONTEXTS_2D + 5,
+                                                 SIG_COEF_CONTEXTS_2D + 5,
+                                                 SIG_COEF_CONTEXTS_2D + 5,
+                                                 SIG_COEF_CONTEXTS_2D + 5,
+                                                 SIG_COEF_CONTEXTS_2D + 5,
+                                                 SIG_COEF_CONTEXTS_2D + 5,
+                                                 SIG_COEF_CONTEXTS_2D + 5,
+                                                 SIG_COEF_CONTEXTS_2D + 5);
 
     __m256i pos_to_offset       = set_128x2(pos_to_off_128, _mm_set1_epi8(SIG_COEF_CONTEXTS_2D + 10));
     __m256i pos_to_offset_large = _mm256_set1_epi8(SIG_COEF_CONTEXTS_2D + 10);
@@ -770,6 +841,26 @@ void svt_av1_get_nz_map_contexts_avx2(const uint8_t* const levels, const int16_t
         coeff_contexts[pos] = 2;
     } else {
         coeff_contexts[pos] = 3;
+    }
+}
+
+// TX_CLASS_2D contexts of the first rows rows (all rows for width 4 and 8); rows is even for width 16.
+void svt_av1_get_nz_map_contexts_2d_rows_avx2(const uint8_t* const levels, const TxSize tx_size, const int32_t rows,
+                                              int8_t* const coeff_contexts) {
+    const int32_t   real_width  = tx_size_wide[tx_size];
+    const int32_t   real_height = tx_size_high[tx_size];
+    const int32_t   width       = get_txb_wide(tx_size);
+    const int32_t   height      = get_txb_high(tx_size);
+    const int32_t   stride      = width + TX_PAD_HOR;
+    const ptrdiff_t offsets[3]  = {0 * stride + 2, 1 * stride + 1, 2 * stride + 0};
+    if (width == 4) {
+        get_4_nz_map_contexts_2d_sse2(levels, height, offsets, coeff_contexts);
+    } else if (width == 8) {
+        get_8_coeff_contexts_2d_avx2(levels, height, offsets, coeff_contexts);
+    } else if (width == 16) {
+        get_16_coeff_contexts_2d_avx2(levels, real_width, real_height, width, rows, offsets, coeff_contexts);
+    } else {
+        get_32n_coeff_contexts_2d_avx2(levels, real_width, real_height, width, rows, offsets, coeff_contexts);
     }
 }
 

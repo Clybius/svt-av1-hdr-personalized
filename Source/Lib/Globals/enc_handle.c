@@ -35,6 +35,7 @@
 #include "pic_manager_process.h"
 #include "rc_process.h"
 #include "md_config_process.h"
+#include "qm_psnr.h"
 #include "enc_dec_process.h"
 #include "ec_process.h"
 #include "packetization_process.h"
@@ -55,6 +56,7 @@
 #include "rc_results.h"
 #include "definitions.h"
 #include "metadata_handle.h"
+#include "grainSynthesis.h"
 #include "noise_generation.h"
 
 #include "pack_unpack_c.h"
@@ -166,7 +168,7 @@ static uint32_t get_num_processors() {
 #ifdef _WIN32
     return GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
 #else
-    return sysconf(_SC_NPROCESSORS_ONLN);
+    return (uint32_t)sysconf(_SC_NPROCESSORS_ONLN);
 #endif
 }
 
@@ -307,6 +309,59 @@ void set_segments_numbers(SequenceControlSet* scs) {
     scs->rest_segment_row_count    = (lp == PARALLEL_LEVEL_1) ? 1
         : scs->input_resolution <= INPUT_SIZE_1080p_RANGE     ? MIN(rest_seg_h, 4)
                                                               : MIN(rest_seg_h, 6);
+
+    // Low-delay ME segment right-sizing, gated to <=540p (INPUT_SIZE_480p_RANGE).
+    //
+    // The ME grid set above is resolution-blind: it is a flat 8x6 = 48 segments for every
+    // resolution >= 640x360, which at 360p is only ~1.25 superblocks of work per segment. In
+    // low delay n_extra_mg is 0, so max_me == 1 and max_me_proc == tot_me_segs (see below):
+    // the ME segment count *is* the ME worker pool, and with a single picture in flight a
+    // segment's cost lands directly on the frame's critical path. Segments beyond what the
+    // configured parallelism can consume are therefore pure per-segment overhead.
+    //
+    // Trim towards whichever floor binds first, and never below it:
+    //   - two segments per core that this parallelism level represents, so the ME pool keeps
+    //     slack to absorb the cost variance between segments, and
+    //   - a bound on the work per segment, so a large frame is never reduced to a handful of
+    //     coarse segments that serialize the ME stage.
+    // Both floors err towards more segments: getting them wrong costs some of the saving, it
+    // does not cost throughput. 720p and above stay on the stock 8x6: pinned 4-core 720p lp3
+    // regresses when the grid is reduced. VOD/RA, lp1, lp5+, and 1x1 grids (CIF and below)
+    // are also untouched.
+    if (scs->static_config.pred_structure == LOW_DELAY && lp != PARALLEL_LEVEL_1 && lp <= PARALLEL_LEVEL_4 &&
+        scs->input_resolution <= INPUT_SIZE_480p_RANGE) {
+        const uint32_t max_sbs_per_seg = 20;
+        const uint32_t lp_cores        = (lp == PARALLEL_LEVEL_2) ? PARALLEL_LEVEL_2_RANGE
+            : (lp == PARALLEL_LEVEL_3)                            ? PARALLEL_LEVEL_3_RANGE
+                                                                  : PARALLEL_LEVEL_4_RANGE;
+        const uint32_t sb_total        = ((scs->max_input_luma_width + BLOCK_SIZE_64 - 1) / BLOCK_SIZE_64) *
+            ((scs->max_input_luma_height + BLOCK_SIZE_64 - 1) / BLOCK_SIZE_64);
+        const uint32_t min_segs = MAX(2 * lp_cores, (sb_total + max_sbs_per_seg - 1) / max_sbs_per_seg);
+
+        uint32_t rows = scs->me_segment_row_count_array;
+        uint32_t cols = scs->me_segment_col_count_array;
+        // Shrink the longer axis one step at a time while staying at or above the floor. Only
+        // ever shrinks, so a grid that is already at or below the floor is left alone.
+        for (;;) {
+            const uint32_t next_rows = (rows >= cols && rows > 1) ? rows - 1 : rows;
+            const uint32_t next_cols = (next_rows == rows && cols > 1) ? cols - 1 : cols;
+            if ((next_rows == rows && next_cols == cols) || next_rows * next_cols < min_segs) {
+                break;
+            }
+            rows = next_rows;
+            cols = next_cols;
+        }
+        scs->me_segment_row_count_array = scs->tf_segment_row_count = rows;
+        scs->me_segment_col_count_array = scs->tf_segment_column_count = cols;
+    }
+
+    // Random access keeps several pictures in flight, so at low parallelism levels full-width ME/TF and TPL segments
+    // still keep the workers busy; finer grids only add per-segment wake-ups and setup (measured at P5 lp4: ~1.5-3%
+    // less CPU time).
+    if (scs->static_config.pred_structure == RANDOM_ACCESS && lp != PARALLEL_LEVEL_1 && lp <= PARALLEL_LEVEL_4) {
+        scs->me_segment_col_count_array = scs->tf_segment_column_count = 1;
+        scs->tpl_segment_col_count_array                               = 1;
+    }
 }
 
 static EbErrorType load_default_buffer_configuration_settings(SequenceControlSet* scs) {
@@ -525,9 +580,7 @@ static EbErrorType load_default_buffer_configuration_settings(SequenceControlSet
         scs->picture_control_set_pool_init_count       = 4;
         scs->pa_reference_picture_buffer_init_count    = 4;
         scs->tpl_reference_picture_buffer_init_count   = 0;
-        // The single-thread dispatcher must queue both the image and recon EOS
-        // before returning control to the application to drain either buffer.
-        scs->output_recon_buffer_fifo_init_count       = scs->lp == 1 ? 2 : 1;
+        scs->output_recon_buffer_fifo_init_count       = 2; // the picture's recon + the recon EOS
         scs->reference_picture_buffer_init_count       = 2;
         scs->picture_control_set_pool_init_count_child = 1;
         scs->enc_dec_pool_init_count                   = 1;
@@ -728,6 +781,15 @@ static EbErrorType load_default_buffer_configuration_settings(SequenceControlSet
         scs->total_process_init_count += (scs->rest_process_init_count = clamp(10, 1, max_rest_proc));
     }
 #undef WORKERS_COUNT
+    // With the full-width random-access segment grid (set_segments_numbers()), workers beyond one picture's ME segments
+    // plus slack mostly wait; each extra one costs wake-ups.
+    if (scs->static_config.pred_structure == RANDOM_ACCESS && lp != PARALLEL_LEVEL_1 && lp <= PARALLEL_LEVEL_4) {
+        const uint32_t me_proc = clamp(tot_me_segs + 2, 1, max_me_proc);
+        if (me_proc < scs->motion_estimation_process_init_count) {
+            scs->total_process_init_count -= scs->motion_estimation_process_init_count - me_proc;
+            scs->motion_estimation_process_init_count = me_proc;
+        }
+    }
     scs->total_process_init_count += 6; // single processes count
     if (scs->static_config.pass == 0 || scs->static_config.pass == 2) {
         SVT_INFO("Level of Parallelism: %u\n", lp);
@@ -1313,8 +1375,9 @@ static ONCE_ROUTINE(init_global_tables) {
     svt_av1_init_me_luts();
     init_fn_ptr();
     svt_aom_init_iscan();
+    svt_av1_init_qmpsnr_weights();
     svt_aom_build_tx_org();
-#if CONFIG_ENABLE_INTER_COMPOUND
+#if CONFIG_ENABLE_INTER_COMPOUND && CONFIG_ENABLE_COMPOUND_TYPES
     svt_av1_init_wedge_masks();
 #endif
 #if CONFIG_ENABLE_INTER_INTRA
@@ -1394,11 +1457,11 @@ EB_API EbErrorType svt_av1_enc_init(EbComponentType* svt_enc_component) {
         MrpCtrls* mrp_ctrl              = &(scs->mrp_ctrls);
         input_data.ref_count_used_list0 = MAX(mrp_ctrl->base_ref_list0_count, mrp_ctrl->non_base_ref_list0_count);
         input_data.ref_count_used_list1 = MAX(mrp_ctrl->base_ref_list1_count, mrp_ctrl->non_base_ref_list1_count);
-        input_data.tpl_synth_size       = svt_aom_set_tpl_group(NULL,
+        input_data.tpl_synth_size = svt_aom_set_tpl_group(NULL,
                                                           svt_aom_get_tpl_group_level(1, scs->static_config.enc_mode),
                                                           input_data.picture_width,
                                                           input_data.picture_height);
-        input_data.aq_mode              = scs->static_config.aq_mode;
+        input_data.aq_mode        = scs->static_config.aq_mode;
 
         input_data.calculate_variance = scs->calculate_variance;
         input_data.calc_hist = scs->calc_hist = scs->allintra == false &&
@@ -2388,7 +2451,7 @@ EB_API EbErrorType svt_av1_enc_init_handle(
     EbSvtAv1EncConfiguration* config_ptr) // pointer passed back to the client during callbacks
 
 {
-    if (p_handle == NULL) {
+    if (p_handle == NULL || config_ptr == NULL) {
         return EB_ErrorBadParameter;
     }
 
@@ -3383,7 +3446,7 @@ static void derive_tf_params(SequenceControlSet* scs) {
     const bool qp0 = scs->static_config.rate_control_mode == 0 && scs->static_config.qp == 0 &&
         !scs->static_config.use_qp_file;
     const bool do_tf = scs->static_config.enable_tf && hierarchical_levels >= 1 && !scs->static_config.lossless && !qp0;
-    const EncMode enc_mode = scs->static_config.enc_mode;
+    const EncMode enc_mode = SVT_ENC_MODE(scs->static_config.enc_mode);
     uint8_t       tf_level = 0;
     if (scs->static_config.pred_structure == LOW_DELAY) {
         // TF disabled for all LD
@@ -3403,6 +3466,10 @@ static void derive_tf_params(SequenceControlSet* scs) {
         tf_level = 9;
     }
     tf_controls(scs, tf_level);
+    // Fast presets omit the non-base controls. Higher layers still use the shorter L1 reference window.
+    if (scs->static_config.enable_tf == 3 && !scs->tf_params_per_type[2].enabled) {
+        scs->tf_params_per_type[2] = scs->tf_params_per_type[1];
+    }
 }
 
 /*
@@ -3629,8 +3696,7 @@ static void set_mrp_ctrl_with_level(const SequenceControlSet* scs, MrpCtrls* mrp
 }
 
 // Preset-driven entry point for setting mrp_ctrl. Owns the
-// enc_mode->mrp_level cascade; callers needing to FORCE a specific level
-// (e.g. LTR override) call set_mrp_ctrl_with_level directly.
+// enc_mode->mrp_level cascade.
 static void set_mrp_ctrl(const SequenceControlSet* scs, MrpCtrls* mrp_ctrl, EncMode enc_mode) {
     uint8_t mrp_level;
     if (scs->static_config.rtc) {
@@ -3842,7 +3908,7 @@ static void validate_scaling_params(SequenceControlSet* scs) {
 
 void set_qp_based_th_scaling_ctrls_default(SequenceControlSet* scs) {
     QpBasedThScaling* qp_ctrls = &scs->qp_based_th_scaling_ctrls;
-    const EncMode     enc_mode = scs->static_config.enc_mode;
+    const EncMode     enc_mode = SVT_ENC_MODE(scs->static_config.enc_mode);
 
     if (enc_mode <= ENC_MR) {
         qp_ctrls->tf_me_qp_based_th_scaling        = 0;
@@ -3894,7 +3960,7 @@ void set_qp_based_th_scaling_ctrls_rtc(SequenceControlSet* scs) {
 
 void set_qp_based_th_scaling_ctrls_all_intra(SequenceControlSet* scs) {
     QpBasedThScaling* qp_ctrls = &scs->qp_based_th_scaling_ctrls;
-    const EncMode     enc_mode = scs->static_config.enc_mode;
+    const EncMode     enc_mode = SVT_ENC_MODE(scs->static_config.enc_mode);
 
     if (enc_mode <= ENC_MR) {
         qp_ctrls->tf_me_qp_based_th_scaling        = 0;
@@ -4374,54 +4440,9 @@ static void set_param_based_on_input(SequenceControlSet* scs) {
     if (scs->static_config.scene_change_detection == 1) {
         SVT_WARN("Scene Change is not optimal and may produce suboptimal keyframe placements\n");
     }
-    // LTR DPB-layout constraint: the natural mrp_level may not provide enough
-    // STORE-safe DPB slots for the configured max_managed_refs. Override to
-    // the cheapest level that does, preferring to preserve non_base list0
-    // count (non_base refs are consulted by every TID>0 frame). RTC-tuned
-    // non-flat-IPP per-preset native capacity:
-    //
-    //   M9   → level 6 (list0 3/3) → ld_reduce 0 → 2 STOREs  (insufficient)
-    //   M10  → level 9 (list0 3/1) → ld_reduce 0 → 2 STOREs  (insufficient)
-    //   M11+ → level 0 (list0 1/1) → ld_reduce 2 → 4 STOREs  (native)
-    //
-    // Fallback choice: level 8 (list0 2/2) when non_base ≥ 2, else level 10
-    // (list0 2/1). See src/Docs/Appendix-Ref-Frame-Management.md §5.
     set_mrp_ctrl(scs, &scs->mrp_ctrls, scs->static_config.enc_mode);
-    if (scs->static_config.max_managed_refs > 0) {
-        const uint8_t safe_pool_size = (uint8_t)svt_numbits(svt_aom_ref_mgmt_storeable_slots_mask(scs));
-        if (safe_pool_size < scs->static_config.max_managed_refs) {
-            const uint8_t fallback_level = (scs->mrp_ctrls.non_base_ref_list0_count >= 2) ? 8 : 10;
-            SVT_LOG(
-                "LTR enabled (max_managed_refs=%u): natural safe pool %u "
-                "insufficient, forcing mrp_level=%u\n",
-                (unsigned)scs->static_config.max_managed_refs,
-                (unsigned)safe_pool_size,
-                (unsigned)fallback_level);
-            set_mrp_ctrl_with_level(scs, &scs->mrp_ctrls, fallback_level);
-        }
-    }
 
-    // Defensive invariant: the override must have left enough STORE-safe
-    // slots. Trips if a future change to set_mrp_ctrl's per-level counts
-    // silently regresses below the cap.
-    if (scs->static_config.max_managed_refs > 0) {
-        const uint8_t safe_pool_size = (uint8_t)svt_numbits(svt_aom_ref_mgmt_storeable_slots_mask(scs));
-        if (safe_pool_size < scs->static_config.max_managed_refs) {
-            SVT_ERROR(
-                "LTR invariant: safe-pool %u < max_managed_refs %u "
-                "(ld_reduce=%u list0=%u/%u hier=%u rtc=%u)\n",
-                (unsigned)safe_pool_size,
-                (unsigned)scs->static_config.max_managed_refs,
-                (unsigned)scs->mrp_ctrls.ld_reduce_ref_buffs,
-                (unsigned)scs->mrp_ctrls.base_ref_list0_count,
-                (unsigned)scs->mrp_ctrls.non_base_ref_list0_count,
-                (unsigned)scs->static_config.hierarchical_levels,
-                (unsigned)scs->static_config.rtc);
-            assert(0 && "LTR safe-pool size < max_managed_refs");
-        }
-    }
-
-    // Snapshot the post-override state; PRESET_CHANGE_EVENT clamps against this.
+    // Snapshot; PRESET_CHANGE_EVENT clamps against this.
     scs->mrp_ctrls_init = scs->mrp_ctrls;
     // set to 1 if multipass and less than 200 frames in resourcecordination
     scs->is_short_clip = scs->static_config.gop_constraint_rc ? 1 : 0;
@@ -4444,15 +4465,78 @@ static void set_param_based_on_input(SequenceControlSet* scs) {
     scs->fast_aa_aware_screen_detection_mode = (scs->static_config.enc_mode >= ENC_M3) ? 1 : 0;
 }
 
+#if CONFIG_ENABLE_FAST_DECODE_3
+#if CONFIG_ENABLE_QUANT_MATRIX
+// Sets the QM levels the caller did not set to level, keeping min <= max.
+static void set_fast_decode_qm_levels(uint8_t* min, uint8_t* max, uint8_t level, bool min_set, bool max_set) {
+    if (!min_set) {
+        *min = max_set ? MIN(level, *max) : level;
+    }
+    if (!max_set) {
+        *max = MAX(level, *min);
+    }
+}
+#endif
+
+// fast_decode 3: still-image settings on top of fast_decode 2. An option is left alone if the caller set it through
+// svt_av1_enc_parse_parameter() or it does not hold its default value.
+static void set_still_image_fast_decode(SequenceControlSet* scs, const EbSvtAv1EncConfiguration* config_struct) {
+    EbSvtAv1EncConfiguration* cfg  = &scs->static_config;
+    const uint8_t             user = config_struct->fast_decode_user_opts;
+    memset(&scs->dec_cost_ctrls, 0, sizeof(scs->dec_cost_ctrls));
+    if (config_struct->fast_decode != 3) {
+        return;
+    }
+    if (!cfg->avif) {
+        SVT_INFO("fast-decode 3 only changes still-image (avif) encodes; using fast-decode 2\n");
+        return;
+    }
+    if (!(user & SVT_AV1_FD_USER_CDEF) && config_struct->cdef_level == DEFAULT) {
+        cfg->cdef_level = 0;
+    }
+    if (!(user & SVT_AV1_FD_USER_RESTORATION) && config_struct->enable_restoration_filtering == DEFAULT) {
+        cfg->enable_restoration_filtering = 0;
+    }
+#if CONFIG_ENABLE_QUANT_MATRIX
+    if (!(user & SVT_AV1_FD_USER_QM) && !config_struct->enable_qm) {
+        cfg->enable_qm = 1;
+    }
+    if (cfg->enable_qm) {
+        set_fast_decode_qm_levels(&cfg->min_qm_level,
+                                  &cfg->max_qm_level,
+                                  5,
+                                  (user & SVT_AV1_FD_USER_QM_MIN) || config_struct->min_qm_level != 8,
+                                  (user & SVT_AV1_FD_USER_QM_MAX) || config_struct->max_qm_level != 15);
+        set_fast_decode_qm_levels(&cfg->min_chroma_qm_level,
+                                  &cfg->max_chroma_qm_level,
+                                  4,
+                                  (user & SVT_AV1_FD_USER_CHROMA_QM_MIN) || config_struct->min_chroma_qm_level != 8,
+                                  (user & SVT_AV1_FD_USER_CHROMA_QM_MAX) || config_struct->max_chroma_qm_level != 15);
+    }
+#endif
+    bool lambda_default = !(user & SVT_AV1_FD_USER_LAMBDA);
+    for (int i = 0; i < SVT_AV1_FRAME_UPDATE_TYPES; i++) {
+        lambda_default = lambda_default && config_struct->lambda_scale_factors[i] == 128;
+    }
+    if (lambda_default) {
+        cfg->lambda_scale_factors[SVT_AV1_KF_UPDATE] = 192;
+    }
+    scs->dec_cost_ctrls.enabled      = true;
+    scs->dec_cost_ctrls.pos_rate     = (1 << AV1_PROB_COST_SHIFT) / 2; // 0.5 bit
+    scs->dec_cost_ctrls.blk_rate     = 8 << AV1_PROB_COST_SHIFT;
+    scs->dec_cost_ctrls.txsplit_rate = 2 << AV1_PROB_COST_SHIFT;
+}
+#endif // CONFIG_ENABLE_FAST_DECODE_3
+
 static void copy_api_from_app(SequenceControlSet* scs, EbSvtAv1EncConfiguration* config_struct) {
     scs->max_input_luma_width  = config_struct->source_width;
     scs->max_input_luma_height = config_struct->source_height;
     // SB Definitions
     scs->static_config.pred_structure = config_struct->pred_structure;
     scs->static_config.rtc            = config_struct->rtc;
-    if (scs->static_config.rtc && scs->static_config.pred_structure != LOW_DELAY) {
+    if (SVT_RTC_TUNE(scs) && scs->static_config.pred_structure != LOW_DELAY) {
         scs->static_config.pred_structure = LOW_DELAY;
-        SVT_WARN("Instance %u: Force low delay pred structure to be used for rtc.\n");
+        SVT_WARN("Forcing low delay pred structure for RTC.\n");
     }
     scs->enable_qp_scaling_flag = scs->allintra ? 0 : 1;
     // Set Picture Parameters for statistics gathering
@@ -4486,7 +4570,7 @@ static void copy_api_from_app(SequenceControlSet* scs, EbSvtAv1EncConfiguration*
         }
     }
 
-    else if (scs->static_config.rtc) {
+    else if (SVT_RTC_TUNE(scs)) {
         if (scs->static_config.enc_mode > ENC_M13) {
             SVT_WARN("Preset M%d is mapped to M13.\n", scs->static_config.enc_mode);
             scs->static_config.enc_mode = ENC_M13;
@@ -4566,7 +4650,12 @@ static void copy_api_from_app(SequenceControlSet* scs, EbSvtAv1EncConfiguration*
     scs->static_config.enable_dg = config_struct->enable_dg;
 
     // Decoder Optimization Flag
+#if CONFIG_ENABLE_FAST_DECODE_3
+    // Library code sees fast_decode 3 as 2; set_still_image_fast_decode() adds the still-image settings
+    scs->static_config.fast_decode = config_struct->fast_decode == 3 ? 2 : config_struct->fast_decode;
+#else
     scs->static_config.fast_decode = config_struct->fast_decode;
+#endif
 
     //Film Grain
     scs->static_config.film_grain_denoise_strength     = config_struct->film_grain_denoise_strength;
@@ -4575,7 +4664,10 @@ static void copy_api_from_app(SequenceControlSet* scs, EbSvtAv1EncConfiguration*
     if (scs->static_config.film_grain_denoise_strength == 0 && scs->static_config.film_grain_denoise_apply == 1) {
         SVT_WARN("Film grain denoise apply signal is going to be ignored when film grain is off.\n");
     }
-    scs->seq_header.film_grain_params_present = (uint8_t)(scs->static_config.film_grain_denoise_strength > 0);
+    scs->seq_header.film_grain_params_present = (uint8_t)(CONFIG_ENABLE_FILM_GRAIN &&
+                                                          (scs->static_config.film_grain_denoise_strength > 0 ||
+                                                           config_struct->fgs_table != NULL ||
+                                                           config_struct->noise_strength > 0));
     scs->static_config.fgs_table              = config_struct->fgs_table;
     scs->static_config.noise_strength         = config_struct->noise_strength;
     scs->static_config.noise_strength_chroma  = config_struct->noise_strength_chroma;
@@ -4611,7 +4703,7 @@ static void copy_api_from_app(SequenceControlSet* scs, EbSvtAv1EncConfiguration*
     } else {
         scs->static_config.rate_control_mode = config_struct->rate_control_mode;
     }
-    if (scs->static_config.pass == ENC_SINGLE_PASS && scs->static_config.rtc) {
+    if (scs->static_config.pass == ENC_SINGLE_PASS && SVT_RTC_TUNE(scs)) {
         if (scs->static_config.enc_mode < ENC_M7) {
             scs->static_config.enc_mode = ENC_M7;
             SVT_WARN("rtc mode only supports presets [7-%d]. Forcing preset to 7.\n", ENC_M13);
@@ -4662,9 +4754,14 @@ static void copy_api_from_app(SequenceControlSet* scs, EbSvtAv1EncConfiguration*
 
     scs->static_config.max_qp_allowed = scs->static_config.lossless ? MIN_QP_VALUE : config_struct->max_qp_allowed;
 
-    scs->static_config.min_qp_allowed      = scs->static_config.lossless ? MIN_QP_VALUE
+    scs->static_config.min_qp_allowed = scs->static_config.lossless ? MIN_QP_VALUE
         : config_struct->min_qp_allowed == MIN_QP_AUTO ? scs->static_config.rate_control_mode ? 4 : MIN_QP_VALUE
                                                        : config_struct->min_qp_allowed;
+    // The decoder codes a qindex-0 frame as lossless, which builds without lossless coding and RTC mode (no 8x8 blocks
+    // at M10+) cannot encode: keep qindex >= 4.
+    if (!CONFIG_ENABLE_LOSSLESS || SVT_RTC_TUNE(scs)) {
+        scs->static_config.min_qp_allowed = AOMMAX(scs->static_config.min_qp_allowed, 1);
+    }
     scs->static_config.vbr_min_section_pct = config_struct->vbr_min_section_pct;
     scs->static_config.vbr_max_section_pct = config_struct->vbr_max_section_pct;
     scs->static_config.under_shoot_pct     = config_struct->under_shoot_pct;
@@ -4705,7 +4802,7 @@ static void copy_api_from_app(SequenceControlSet* scs, EbSvtAv1EncConfiguration*
     scs->subsampling_y     = (scs->chroma_format_idc >= EB_YUV422 ? 0 : 1);
     // Force screen-content detection OFF when allintra
     const bool allintra = scs->allintra;
-    const bool rtc      = scs->static_config.rtc;
+    const bool rtc      = SVT_RTC_TUNE(scs);
     if (allintra) {
         if (config_struct->screen_content_mode <= 1) {
             scs->static_config.screen_content_mode = config_struct->screen_content_mode;
@@ -4887,19 +4984,19 @@ static void copy_api_from_app(SequenceControlSet* scs, EbSvtAv1EncConfiguration*
     scs->static_config.max_qm_level        = config_struct->max_qm_level;
     scs->static_config.min_chroma_qm_level = config_struct->min_chroma_qm_level;
     scs->static_config.max_chroma_qm_level = config_struct->max_chroma_qm_level;
+#if CONFIG_ENABLE_FAST_DECODE_3
+    set_still_image_fast_decode(scs, config_struct);
+#endif
     if (scs->static_config.enable_qm && scs->static_config.min_qm_level == 15 &&
         scs->static_config.max_qm_level == 15 && scs->static_config.min_chroma_qm_level == 15 &&
         scs->static_config.max_chroma_qm_level == 15) {
         SVT_WARN("Quantization matrices will be forced off since all min/max quant matrix levels are set to 15\n");
         scs->static_config.enable_qm = 0;
     }
-    if (scs->static_config.enable_qm && scs->static_config.lossless) {
-        SVT_WARN("Quantization matrices will be forced off since lossless coding is applied\n");
-        scs->static_config.enable_qm = 0;
-    }
-    scs->static_config.startup_mg_size   = config_struct->startup_mg_size;
-    scs->static_config.startup_qp_offset = config_struct->startup_qp_offset;
-    scs->static_config.enable_roi_map    = config_struct->enable_roi_map;
+    scs->static_config.startup_mg_size    = config_struct->startup_mg_size;
+    scs->static_config.startup_qp_offset  = config_struct->startup_qp_offset;
+    scs->static_config.enable_roi_map     = config_struct->enable_roi_map;
+    scs->static_config.roi_map_block_size = config_struct->roi_map_block_size;
 
     // Variance Boost
     scs->static_config.enable_variance_boost   = config_struct->enable_variance_boost;
@@ -4944,6 +5041,16 @@ static void copy_api_from_app(SequenceControlSet* scs, EbSvtAv1EncConfiguration*
     // Runtime MG-size change: propagate caller's ceiling (0 = MG size fixed).
     scs->static_config.max_hierarchical_levels = config_struct->max_hierarchical_levels;
 
+    // Application-managed LTR addresses references by frame_id so a decoder can
+    // detect a DPB that has diverged from the encoder's under loss. Enabled only
+    // for LTR; every other configuration keeps the flag clear.
+    //
+    // current_frame_id is derived from picture_number, which is only a valid id
+    // source while decode order matches input order. LTR requires LOW_DELAY
+    // (enforced in enc_settings.c), which is what guarantees that.
+    scs->seq_header.frame_id_numbers_present_flag = scs->static_config.max_managed_refs > 0;
+
+    scs->static_config.max_allowed_consecutive_frames_skips = config_struct->max_allowed_consecutive_frames_skips;
     // Noise normalization strength
     scs->static_config.noise_norm_strength = config_struct->noise_norm_strength;
     //Alt-ref keyframe temporal filtering strength
@@ -5033,6 +5140,10 @@ static void copy_api_from_app(SequenceControlSet* scs, EbSvtAv1EncConfiguration*
         scs->static_config.variance_boost_curve = 3;
     }
 
+#if !CONFIG_ENABLE_QUANT_MATRIX
+    // Quantization matrices are compiled out (flat quantizers): never signal them (tunes IQ and MS-SSIM enable them).
+    scs->static_config.enable_qm = 0;
+#endif
     return;
 }
 
@@ -5042,7 +5153,11 @@ static void copy_api_from_app(SequenceControlSet* scs, EbSvtAv1EncConfiguration*
 **********************************/
 EB_API EbErrorType svt_av1_enc_set_parameter(EbComponentType*          svt_enc_component,
                                              EbSvtAv1EncConfiguration* config_struct) {
-    if (svt_enc_component == NULL) {
+    if (svt_enc_component == NULL || config_struct == NULL) {
+        return EB_ErrorBadParameter;
+    }
+    if (config_struct->enable_tf > 3) {
+        SVT_ERROR("Temporal filtering mode must be 0 (off), 1 (manual), 2 (adaptive), or 3 (all frames)\n");
         return EB_ErrorBadParameter;
     }
 
@@ -5055,6 +5170,15 @@ EB_API EbErrorType svt_av1_enc_set_parameter(EbComponentType*          svt_enc_c
     if (return_error == EB_ErrorBadParameter) {
         return EB_ErrorBadParameter;
     }
+#if RTC_BUILD
+    // The RTC build is compiled for rtc mode only (SVT_RTC_TUNE, SVT_ALLINTRA): the settings above were derived as
+    // rtc and verified against the requested flags; encode in rtc mode.
+    if (scs->allintra) {
+        SVT_ERROR("All-intra and AVIF coding are not supported by the RTC build\n");
+        return EB_ErrorBadParameter;
+    }
+    scs->static_config.rtc = 1;
+#endif
 
     if (scs->static_config.avif) {
         scs->seq_header.still_picture                = 1;
@@ -5088,6 +5212,25 @@ EB_API EbErrorType svt_av1_enc_set_parameter(EbComponentType*          svt_enc_c
     }
 
     set_param_based_on_input(scs);
+
+    // LTR pins anchors in DPB slots {4,5,6,7} (svt_aom_ref_mgmt_storeable_slots_mask).
+    // That is only safe while the regular refs stay in the bottom 4, i.e. ref counts
+    // <= 2, which is exactly ld_reduce_ref_buffs >= 1. At ld_reduce == 0 the encoder
+    // uses 3 refs (LAST3 = long_base = slot 7) and exclusively refreshes slots 4/5,
+    // so anchors would collide. Checked here: this is the first point where
+    // mrp_ctrls is populated and an error can still be returned.
+    if (scs->static_config.max_managed_refs > 0 && scs->mrp_ctrls.ld_reduce_ref_buffs == 0) {
+        SVT_ERROR(
+            "max_managed_refs > 0 requires a preset whose reference counts are all <= 2 "
+            "(ld_reduce_ref_buffs >= 1); use enc_mode >= 9 with rtc=1, or enc_mode >= 10 "
+            "without. Got ld_reduce_ref_buffs=0 (enc_mode=%d rtc=%u list0=%u/%u)\n",
+            (int)scs->static_config.enc_mode,
+            (unsigned)scs->static_config.rtc,
+            (unsigned)scs->mrp_ctrls.base_ref_list0_count,
+            (unsigned)scs->mrp_ctrls.non_base_ref_list0_count);
+        return EB_ErrorBadParameter;
+    }
+
     // Initialize the Prediction Structure Group. Free any group from a previous
     // svt_av1_enc_set_parameter() call on this handle so it is not leaked.
     EB_DELETE(enc_handle->scs_instance->enc_ctx->prediction_structure_group_ptr);
@@ -5131,7 +5274,7 @@ EB_API EbErrorType svt_av1_enc_stream_header(EbComponentType*     svt_enc_compon
                                              EbBufferHeaderType** output_stream_ptr) {
     EbErrorType return_error = EB_ErrorNone;
 
-    if (!svt_enc_component) {
+    if (!svt_enc_component || !output_stream_ptr) {
         return EB_ErrorBadParameter;
     }
 
@@ -5145,6 +5288,7 @@ EB_API EbErrorType svt_av1_enc_stream_header(EbComponentType*     svt_enc_compon
     memset(&output_bitstream, 0, sizeof(OutputBitstreamUnit));
     bitstream.output_bitstream_ptr = &output_bitstream;
     EB_MALLOC_OBJECT(output_stream_buffer);
+    memset(output_stream_buffer, 0, sizeof(EbBufferHeaderType));
     EB_MALLOC_ARRAY_NO_CHECK(output_stream_buffer->p_buffer, output_buffer_size);
     if (!output_stream_buffer->p_buffer) {
         EB_FREE(output_stream_buffer);
@@ -5500,8 +5644,7 @@ EbErrorType svt_input_buffer_header_update(EbBufferHeaderType* input_buffer, Seq
 **************************************/
 EbErrorType svt_input_y8b_update(EbBufferHeaderType* input_buffer, SequenceControlSet* scs) {
     EbPictureBufferDescInitData input_pic_buf_desc_init_data;
-    EbSvtAv1EncConfiguration*   config   = &scs->static_config;
-    uint8_t                     is_16bit = 0;
+    EbSvtAv1EncConfiguration*   config = &scs->static_config;
 
     input_pic_buf_desc_init_data.max_width = !(scs->max_input_luma_width % 8)
         ? scs->max_input_luma_width
@@ -5515,7 +5658,7 @@ EbErrorType svt_input_y8b_update(EbBufferHeaderType* input_buffer, SequenceContr
 
     input_pic_buf_desc_init_data.border = scs->border;
 
-    input_pic_buf_desc_init_data.split_mode = is_16bit ? true : false;
+    input_pic_buf_desc_init_data.split_mode = false;
 
     input_pic_buf_desc_init_data.buffer_enable_mask = PICTURE_BUFFER_DESC_LUMA_MASK; //allocate for 8bit Luma only
     input_pic_buf_desc_init_data.is_16bit_pipeline  = 0;
@@ -5612,10 +5755,30 @@ static void copy_input_buffer(SequenceControlSet* scs, EbBufferHeaderType* dst, 
 
 // Update the input picture definitions: resolution of the sequence
 static EbErrorType validate_on_the_fly_settings(EbBufferHeaderType* input_ptr, SequenceControlSet* scs,
-                                                EbHandle config_mutex) {
+                                                EbHandle config_mutex, bool* has_protected_event) {
+    *has_protected_event = false;
     EbPrivDataNode* node = (EbPrivDataNode*)input_ptr->p_app_private;
     while (node) {
-        if (node->node_type == RES_CHANGE_EVENT) {
+        *has_protected_event |= node->node_type == REF_FRAME_SCALING_EVENT || node->node_type == REF_STORE_EVENT ||
+            node->node_type == REF_CLEAR_EVENT || node->node_type == REF_USE_EVENT ||
+            node->node_type == MG_SIZE_CHANGE_EVENT;
+        if (node->node_type == FILM_GRAIN_EVENT) {
+            if (node->size != sizeof(AomFilmGrain) || node->data == NULL) {
+                SVT_ERROR("FILM_GRAIN_EVENT requires an AomFilmGrain payload\n");
+                return EB_ErrorBadParameter;
+            }
+            const AomFilmGrain* grain = (const AomFilmGrain*)node->data;
+            if (!svt_aom_film_grain_params_valid(grain, scs->subsampling_x && scs->subsampling_y) ||
+                (grain->apply_grain &&
+                 (uint32_t)grain->bit_depth != SVT_EFFECTIVE_BIT_DEPTH(scs->static_config.encoder_bit_depth))) {
+                SVT_ERROR("FILM_GRAIN_EVENT contains invalid grain parameters\n");
+                return EB_ErrorBadParameter;
+            }
+            if (!scs->seq_header.film_grain_params_present) {
+                SVT_ERROR("FILM_GRAIN_EVENT requires film grain signaling enabled at initialization\n");
+                return EB_ErrorBadParameter;
+            }
+        } else if (node->node_type == RES_CHANGE_EVENT) {
             SvtAv1InputPicDef* node_data = (SvtAv1InputPicDef*)node->data;
             if (input_ptr->pic_type != EB_AV1_KEY_PICTURE) {
                 SVT_ERROR("Resolution change on the fly not supported for non key frames\n");
@@ -5793,6 +5956,10 @@ static EbErrorType validate_on_the_fly_settings(EbBufferHeaderType* input_ptr, S
 * Empty This Buffer
 **********************************/
 EB_API EbErrorType svt_av1_enc_send_picture(EbComponentType* svt_enc_component, EbBufferHeaderType* p_buffer) {
+    if (!svt_enc_component || !p_buffer) {
+        return EB_ErrorBadParameter;
+    }
+
     EbErrorType         return_val     = EB_ErrorNone;
     EbEncHandle*        enc_handle_ptr = (EbEncHandle*)svt_enc_component->p_component_private;
     EbObjectWrapper*    eb_wrapper_ptr;
@@ -5826,7 +5993,8 @@ EB_API EbErrorType svt_av1_enc_send_picture(EbComponentType* svt_enc_component, 
     // settings() leaves EOS clear for these. If EOS is set afterwards it is a
     // fail-hard rejection (ref-frame management misuse) or the caller's own
     // end-of-stream, so fall through and let the encoder drain as before.
-    if (validate_on_the_fly_settings(p_buffer, scs, enc_handle_ptr->scs_instance->config_mutex)) {
+    bool has_protected_event = false;
+    if (validate_on_the_fly_settings(p_buffer, scs, enc_handle_ptr->scs_instance->config_mutex, &has_protected_event)) {
         return_val = EB_ErrorBadParameter;
         if (!(p_buffer->flags & EB_BUFFERFLAG_EOS)) {
             return EB_ErrorBadParameter;
@@ -5899,10 +6067,15 @@ EB_API EbErrorType svt_av1_enc_send_picture(EbComponentType* svt_enc_component, 
         svt_release_object(y8b_wrapper);
         return EB_ErrorInsufficientResources;
     }
+    const bool protected_input = (p_buffer->flags & EB_BUFFERFLAG_EOS) || p_buffer->pic_type == EB_AV1_KEY_PICTURE ||
+        p_buffer->pic_type == EB_AV1_INTRA_ONLY_PICTURE || p_buffer->pic_type == EB_AV1_FW_KEY_PICTURE ||
+        p_buffer->pic_type == EB_AV1_SWITCH_PICTURE || has_protected_event;
+    const bool    skip_frame    = svt_av1_rc_try_reserve_frame_skip(scs, protected_input);
     InputCommand* input_cmd_obj = (InputCommand*)input_cmd_wrp->object_ptr;
     //Fill the command with two picture buffers
     input_cmd_obj->eb_input_wrapper_ptr = eb_wrapper_ptr;
     input_cmd_obj->y8b_wrapper          = y8b_wrapper;
+    input_cmd_obj->skip_frame           = skip_frame;
     // Only now is EOS actually in the pipeline; recording it earlier would make
     // deinit drain for a packet that was never going to be produced.
     enc_handle_ptr->eos_received += p_buffer->flags & EB_BUFFERFLAG_EOS;
@@ -5916,7 +6089,7 @@ EB_API EbErrorType svt_av1_enc_send_picture(EbComponentType* svt_enc_component, 
     }
 #endif
 
-    return return_val;
+    return return_val != EB_ErrorNone ? return_val : (skip_frame ? EB_NoErrorFrameSkipped : EB_ErrorNone);
 }
 
 static void copy_output_recon_buffer(EbBufferHeaderType* dst, EbBufferHeaderType* src) {
@@ -5949,6 +6122,10 @@ static void copy_output_recon_buffer(EbBufferHeaderType* dst, EbBufferHeaderType
 **********************************/
 EB_API EbErrorType svt_av1_enc_get_packet(EbComponentType* svt_enc_component, EbBufferHeaderType** p_buffer,
                                           unsigned char pic_send_done) {
+    if (!svt_enc_component || !p_buffer) {
+        return EB_ErrorBadParameter;
+    }
+
     EbErrorType                     return_error   = EB_ErrorNone;
     EbEncHandle*                    enc_handle     = (EbEncHandle*)svt_enc_component->p_component_private;
     EbObjectWrapper*                eb_wrapper_ptr = NULL;
@@ -5992,7 +6169,7 @@ EB_API EbErrorType svt_av1_enc_get_packet(EbComponentType* svt_enc_component, Eb
 }
 
 EB_API void svt_av1_enc_release_out_buffer(EbBufferHeaderType** p_buffer) {
-    if (p_buffer && (*p_buffer)->wrapper_ptr) {
+    if (p_buffer && *p_buffer && (*p_buffer)->wrapper_ptr) {
         if ((*p_buffer)->p_buffer) {
             EB_FREE((*p_buffer)->p_buffer);
         }
@@ -6006,6 +6183,10 @@ EB_API void svt_av1_enc_release_out_buffer(EbBufferHeaderType** p_buffer) {
 * Fill This Buffer
 **********************************/
 EB_API EbErrorType svt_av1_get_recon(EbComponentType* svt_enc_component, EbBufferHeaderType* p_buffer) {
+    if (!svt_enc_component || !p_buffer) {
+        return EB_ErrorBadParameter;
+    }
+
     EbErrorType      return_error   = EB_ErrorNone;
     EbEncHandle*     enc_handle     = (EbEncHandle*)svt_enc_component->p_component_private;
     EbObjectWrapper* eb_wrapper_ptr = NULL;
@@ -6065,7 +6246,7 @@ EB_API const char* svt_hdr_get_version(void) {
 
 EB_API void svt_av1_print_version(void) {
     SVT_INFO("-------------------------------------------\n");
-    SVT_INFO("SVT [version]:\tSVT-AV1-HDR Encoder Lib %s \"Ghost Robot\"\n", SVT_AV1_CVS_VERSION);
+    SVT_INFO("SVT [version]:\tSVT-AV1-HDR Encoder Lib %s \"Ratchet\"\n", SVT_AV1_CVS_VERSION);
     const char* compiler =
 #if defined(__clang__) && defined(__apple_build_version__)
         __VERSION__ "\t"
@@ -6173,8 +6354,7 @@ static EbErrorType allocate_frame_buffer(SequenceControlSet* scs, EbBufferHeader
 static EbErrorType allocate_y8b_frame_buffer(SequenceControlSet* scs, EbBufferHeaderType* input_buffer) {
     EbErrorType                 return_error = EB_ErrorNone;
     EbPictureBufferDescInitData input_pic_buf_desc_init_data;
-    EbSvtAv1EncConfiguration*   config   = &scs->static_config;
-    uint8_t                     is_16bit = 0;
+    EbSvtAv1EncConfiguration*   config = &scs->static_config;
 
     input_pic_buf_desc_init_data.max_width = !(scs->max_input_luma_width % 8)
         ? scs->max_input_luma_width
@@ -6188,7 +6368,7 @@ static EbErrorType allocate_y8b_frame_buffer(SequenceControlSet* scs, EbBufferHe
 
     input_pic_buf_desc_init_data.border = scs->border;
 
-    input_pic_buf_desc_init_data.split_mode = is_16bit ? true : false;
+    input_pic_buf_desc_init_data.split_mode = false;
 
     input_pic_buf_desc_init_data.buffer_enable_mask = PICTURE_BUFFER_DESC_LUMA_MASK; //allocate for 8bit Luma only
     input_pic_buf_desc_init_data.is_16bit_pipeline  = 0;
@@ -6269,7 +6449,8 @@ void svt_input_buffer_header_destroyer(EbPtr p) {
     EbBufferHeaderType*  obj = (EbBufferHeaderType*)p;
     EbPictureBufferDesc* buf = (EbPictureBufferDesc*)obj->p_buffer;
     if (buf) {
-        EB_FREE_ALIGNED_ARRAY(buf->buffer_alloc);
+        EB_FREE_ALIGNED_ARRAY(buf->buffer_alloc_raw);
+        buf->buffer_alloc     = NULL;
         buf->buffer_alloc_sz  = 0;
         buf->y_buffer         = NULL;
         buf->u_buffer         = NULL;
@@ -6278,6 +6459,8 @@ void svt_input_buffer_header_destroyer(EbPtr p) {
         buf->u_buffer_bit_inc = NULL;
         buf->v_buffer_bit_inc = NULL;
     }
+    // overlay candidates that were never coded keep their copy of the metadata
+    svt_metadata_array_free(&obj->metadata);
 
     EB_DELETE(buf);
     EB_FREE(obj);
@@ -6325,6 +6508,10 @@ EbErrorType svt_output_buffer_header_creator(EbPtr* object_dbl_ptr, EbPtr object
 
 void svt_output_buffer_header_destroyer(EbPtr p) {
     EbBufferHeaderType* obj = (EbBufferHeaderType*)p;
+    // a hidden frame still waiting for its show_existing_frame holds that frame's metadata
+    svt_metadata_array_free(&obj->metadata);
+    // a packet never released through svt_av1_enc_release_out_buffer still owns its bitstream
+    EB_FREE(obj->p_buffer);
     EB_FREE(obj);
 }
 
@@ -6373,7 +6560,8 @@ void svt_output_recon_buffer_header_destroyer(EbPtr p) {
 **********************************/
 EB_API EbErrorType svt_av1_enc_get_stream_info(EbComponentType* svt_enc_component, uint32_t stream_info_id,
                                                void* info) {
-    if (stream_info_id >= SVT_AV1_STREAM_INFO_END || stream_info_id < SVT_AV1_STREAM_INFO_START) {
+    if (!svt_enc_component || !info || stream_info_id >= SVT_AV1_STREAM_INFO_END ||
+        stream_info_id < SVT_AV1_STREAM_INFO_START) {
         return EB_ErrorBadParameter;
     }
     EbEncHandle*    enc_handle       = svt_enc_component->p_component_private;

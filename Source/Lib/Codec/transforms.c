@@ -2538,6 +2538,12 @@ uint64_t svt_handle_transform64x64_c(int32_t* output) {
     return three_quad_energy;
 }
 
+uint64_t svt_av1_fwd_txfm2d_64x64_energy_c(int16_t* input, int32_t* output, uint32_t input_stride,
+                                           TxType transform_type, uint8_t bit_depth) {
+    svt_av1_fwd_txfm2d_64x64(input, output, input_stride, transform_type, bit_depth);
+    return svt_handle_transform64x64(output);
+}
+
 void svt_av1_transform_two_d_64x64_c(int16_t* input, int32_t* output, uint32_t input_stride, TxType transform_type,
                                      uint8_t bit_depth) {
     int32_t       intermediate_transform_buffer[64 * 64];
@@ -2796,7 +2802,7 @@ void svt_av1_fwd_txfm2d_4x8_c(int16_t* input, int32_t* output, uint32_t input_st
         input, input_stride, output, &cfg, intermediate_transform_buffer, bit_depth);
 }
 
-#if CONFIG_ENABLE_TX_PF_N2
+#if CONFIG_ENABLE_TX_PF_N2 && CONFIG_ENABLE_TX_PF_ALL
 static EbErrorType av1_estimate_transform_N2(int16_t* residual_buffer, uint32_t residual_stride, int32_t* coeff_buffer,
                                              uint32_t coeff_stride, TxSize transform_size, uint64_t* three_quad_energy,
                                              uint32_t bit_depth, TxType transform_type, PlaneType component_type)
@@ -2953,8 +2959,45 @@ static EbErrorType av1_estimate_transform_N2(int16_t* residual_buffer, uint32_t 
 
     return return_error;
 }
-#endif // CONFIG_ENABLE_TX_PF_N2
+#endif // CONFIG_ENABLE_TX_PF_N2 && CONFIG_ENABLE_TX_PF_ALL
 
+#if CONFIG_COMPACT_KERNELS
+static EbErrorType av1_estimate_transform_default(int16_t* residual_buffer, uint32_t residual_stride,
+                                                  int32_t* coeff_buffer, uint32_t coeff_stride, TxSize transform_size,
+                                                  uint64_t* three_quad_energy, uint32_t bit_depth,
+                                                  TxType transform_type, PlaneType component_type);
+
+// The N4 shape is the full transform's top-left quarter with all other coefficients zero. Coefficients of 64-length
+// transforms are packed with a stride of 32.
+static void zero_outside_top_left_quarter(int32_t* coeff, TxSize tx_size) {
+    const int keep_w = tx_size_wide[tx_size] / 4, keep_h = tx_size_high[tx_size] / 4;
+    const int w = AOMMIN(tx_size_wide[tx_size], 32), h = AOMMIN(tx_size_high[tx_size], 32);
+    for (int r = 0; r < keep_h; r++) {
+        memset(coeff + r * w + keep_w, 0, (w - keep_w) * sizeof(*coeff));
+    }
+    memset(coeff + keep_h * w, 0, (h - keep_h) * w * sizeof(*coeff));
+}
+
+static EbErrorType av1_estimate_transform_N4(int16_t* residual_buffer, uint32_t residual_stride, int32_t* coeff_buffer,
+                                             uint32_t coeff_stride, TxSize transform_size, uint64_t* three_quad_energy,
+                                             uint32_t bit_depth, TxType transform_type, PlaneType component_type) {
+    const EbErrorType return_error = av1_estimate_transform_default(residual_buffer,
+                                                                    residual_stride,
+                                                                    coeff_buffer,
+                                                                    coeff_stride,
+                                                                    transform_size,
+                                                                    three_quad_energy,
+                                                                    bit_depth,
+                                                                    transform_type,
+                                                                    component_type);
+    zero_outside_top_left_quarter(coeff_buffer, transform_size);
+    // The N4 shape does not measure the energy outside the coded 32x32 area of 64-length transforms.
+    if (tx_size_wide[transform_size] == 64 || tx_size_high[transform_size] == 64) {
+        *three_quad_energy = 0;
+    }
+    return return_error;
+}
+#else
 static EbErrorType av1_estimate_transform_N4(int16_t* residual_buffer, uint32_t residual_stride, int32_t* coeff_buffer,
                                              uint32_t coeff_stride, TxSize transform_size, uint64_t* three_quad_energy,
                                              uint32_t bit_depth, TxType transform_type, PlaneType component_type)
@@ -2971,9 +3014,10 @@ static EbErrorType av1_estimate_transform_N4(int16_t* residual_buffer, uint32_t 
         if (transform_type != DCT_DCT) {
             svt_av1_fwd_txfm2d_64x32_N4_c(residual_buffer, coeff_buffer, residual_stride, transform_type, bit_depth);
         } else
+#else
+        assert(transform_type == DCT_DCT); // non-DCT at large/rect tx forbidden by ext-tx set
 #endif
         {
-            assert(transform_type == DCT_DCT); // non-DCT at large/rect tx forbidden by ext-tx set
             svt_av1_fwd_txfm2d_64x32_N4(residual_buffer, coeff_buffer, residual_stride, transform_type, bit_depth);
         }
 
@@ -2986,9 +3030,10 @@ static EbErrorType av1_estimate_transform_N4(int16_t* residual_buffer, uint32_t 
         if (transform_type != DCT_DCT) {
             svt_av1_fwd_txfm2d_32x64_N4_c(residual_buffer, coeff_buffer, residual_stride, transform_type, bit_depth);
         } else
+#else
+        assert(transform_type == DCT_DCT); // non-DCT at large/rect tx forbidden by ext-tx set
 #endif
         {
-            assert(transform_type == DCT_DCT); // non-DCT at large/rect tx forbidden by ext-tx set
             svt_av1_fwd_txfm2d_32x64_N4(residual_buffer, coeff_buffer, residual_stride, transform_type, bit_depth);
         }
 
@@ -3001,9 +3046,10 @@ static EbErrorType av1_estimate_transform_N4(int16_t* residual_buffer, uint32_t 
         if (transform_type != DCT_DCT) {
             svt_av1_fwd_txfm2d_64x16_N4_c(residual_buffer, coeff_buffer, residual_stride, transform_type, bit_depth);
         } else
+#else
+        assert(transform_type == DCT_DCT); // non-DCT at large/rect tx forbidden by ext-tx set
 #endif
         {
-            assert(transform_type == DCT_DCT); // non-DCT at large/rect tx forbidden by ext-tx set
             svt_av1_fwd_txfm2d_64x16_N4(residual_buffer, coeff_buffer, residual_stride, transform_type, bit_depth);
         }
 
@@ -3016,9 +3062,10 @@ static EbErrorType av1_estimate_transform_N4(int16_t* residual_buffer, uint32_t 
         if (transform_type != DCT_DCT) {
             svt_av1_fwd_txfm2d_16x64_N4_c(residual_buffer, coeff_buffer, residual_stride, transform_type, bit_depth);
         } else
+#else
+        assert(transform_type == DCT_DCT); // non-DCT at large/rect tx forbidden by ext-tx set
 #endif
         {
-            assert(transform_type == DCT_DCT); // non-DCT at large/rect tx forbidden by ext-tx set
             svt_av1_fwd_txfm2d_16x64_N4(residual_buffer, coeff_buffer, residual_stride, transform_type, bit_depth);
         }
 
@@ -3145,7 +3192,9 @@ static EbErrorType av1_estimate_transform_N4(int16_t* residual_buffer, uint32_t 
 
     return return_error;
 }
+#endif // CONFIG_COMPACT_KERNELS
 
+#if CONFIG_ENABLE_TX_PF_ALL
 static EbErrorType av1_estimate_transform_ONLY_DC(int16_t* residual_buffer, uint32_t residual_stride,
                                                   int32_t* coeff_buffer, uint32_t coeff_stride, TxSize transform_size,
                                                   uint64_t* three_quad_energy, uint32_t bit_depth,
@@ -3170,6 +3219,7 @@ static EbErrorType av1_estimate_transform_ONLY_DC(int16_t* residual_buffer, uint
     }
     return return_error;
 }
+#endif // CONFIG_ENABLE_TX_PF_ALL
 
 static EbErrorType av1_estimate_transform_default(int16_t* residual_buffer, uint32_t residual_stride,
                                                   int32_t* coeff_buffer, uint32_t coeff_stride, TxSize transform_size,
@@ -3188,9 +3238,10 @@ static EbErrorType av1_estimate_transform_default(int16_t* residual_buffer, uint
         if (transform_type != DCT_DCT) {
             svt_av1_fwd_txfm2d_64x32_c(residual_buffer, coeff_buffer, residual_stride, transform_type, bit_depth);
         } else
+#else
+        assert(transform_type == DCT_DCT); // non-DCT at large/rect tx forbidden by ext-tx set
 #endif
         {
-            assert(transform_type == DCT_DCT); // non-DCT at large/rect tx forbidden by ext-tx set
             svt_av1_fwd_txfm2d_64x32(residual_buffer, coeff_buffer, residual_stride, transform_type, bit_depth);
         }
 
@@ -3203,9 +3254,10 @@ static EbErrorType av1_estimate_transform_default(int16_t* residual_buffer, uint
         if (transform_type != DCT_DCT) {
             svt_av1_fwd_txfm2d_32x64_c(residual_buffer, coeff_buffer, residual_stride, transform_type, bit_depth);
         } else
+#else
+        assert(transform_type == DCT_DCT); // non-DCT at large/rect tx forbidden by ext-tx set
 #endif
         {
-            assert(transform_type == DCT_DCT); // non-DCT at large/rect tx forbidden by ext-tx set
             svt_av1_fwd_txfm2d_32x64(residual_buffer, coeff_buffer, residual_stride, transform_type, bit_depth);
         }
 
@@ -3218,9 +3270,10 @@ static EbErrorType av1_estimate_transform_default(int16_t* residual_buffer, uint
         if (transform_type != DCT_DCT) {
             svt_av1_fwd_txfm2d_64x16_c(residual_buffer, coeff_buffer, residual_stride, transform_type, bit_depth);
         } else
+#else
+        assert(transform_type == DCT_DCT); // non-DCT at large/rect tx forbidden by ext-tx set
 #endif
         {
-            assert(transform_type == DCT_DCT); // non-DCT at large/rect tx forbidden by ext-tx set
             svt_av1_fwd_txfm2d_64x16(residual_buffer, coeff_buffer, residual_stride, transform_type, bit_depth);
         }
 
@@ -3233,9 +3286,10 @@ static EbErrorType av1_estimate_transform_default(int16_t* residual_buffer, uint
         if (transform_type != DCT_DCT) {
             svt_av1_fwd_txfm2d_16x64_c(residual_buffer, coeff_buffer, residual_stride, transform_type, bit_depth);
         } else
+#else
+        assert(transform_type == DCT_DCT); // non-DCT at large/rect tx forbidden by ext-tx set
 #endif
         {
-            assert(transform_type == DCT_DCT); // non-DCT at large/rect tx forbidden by ext-tx set
             svt_av1_fwd_txfm2d_16x64(residual_buffer, coeff_buffer, residual_stride, transform_type, bit_depth);
         }
 
@@ -3317,11 +3371,8 @@ static EbErrorType av1_estimate_transform_default(int16_t* residual_buffer, uint
         break;
 
     case TX_64X64:
-
-        svt_av1_fwd_txfm2d_64x64(residual_buffer, coeff_buffer, residual_stride, transform_type, bit_depth);
-
-        *three_quad_energy = svt_handle_transform64x64(coeff_buffer);
-
+        *three_quad_energy = svt_av1_fwd_txfm2d_64x64_energy(
+            residual_buffer, coeff_buffer, residual_stride, transform_type, bit_depth);
         break;
 
     case TX_32X32:
@@ -3461,7 +3512,7 @@ EbErrorType svt_aom_estimate_transform(PictureControlSet* pcs, ModeDecisionConte
                                               bit_depth,
                                               transform_type,
                                               component_type);
-#if CONFIG_ENABLE_TX_PF_N2
+#if CONFIG_ENABLE_TX_PF_N2 && CONFIG_ENABLE_TX_PF_ALL
     case N2_SHAPE:
         return av1_estimate_transform_N2(residual_buffer,
                                          residual_stride,
@@ -3483,6 +3534,7 @@ EbErrorType svt_aom_estimate_transform(PictureControlSet* pcs, ModeDecisionConte
                                          bit_depth,
                                          transform_type,
                                          component_type);
+#if CONFIG_ENABLE_TX_PF_ALL
     case ONLY_DC_SHAPE:
         return av1_estimate_transform_ONLY_DC(residual_buffer,
                                               residual_stride,
@@ -3493,6 +3545,7 @@ EbErrorType svt_aom_estimate_transform(PictureControlSet* pcs, ModeDecisionConte
                                               bit_depth,
                                               transform_type,
                                               component_type);
+#endif
     default:
         break;
     }
@@ -3613,6 +3666,8 @@ static void highbd_fwd_txfm_32x8_n4(int16_t* src_diff, TranLow* coeff, int diff_
 }
 
 //PF_N2
+// CONFIG_ENABLE_TX_PF_ALL: TPL (the only N2 user) codes 16x16, 16x4 and 32x8 only.
+#if CONFIG_ENABLE_TX_PF_ALL
 static void highbd_fwd_txfm_64x64_n2(int16_t* src_diff, TranLow* coeff, int diff_stride, TxfmParam* txfm_param) {
     assert(txfm_param->tx_type == DCT_DCT);
     int32_t*  dst_coeff = (int32_t*)coeff;
@@ -3654,6 +3709,7 @@ static void highbd_fwd_txfm_32x32_n2(int16_t* src_diff, TranLow* coeff, int diff
     const int    bd        = txfm_param->bd;
     svt_av1_fwd_txfm2d_32x32_N2(src_diff, dst_coeff, diff_stride, tx_type, bd);
 }
+#endif // CONFIG_ENABLE_TX_PF_ALL
 
 static void highbd_fwd_txfm_16x16_n2(int16_t* src_diff, TranLow* coeff, int diff_stride, TxfmParam* txfm_param) {
     int32_t*     dst_coeff = (int32_t*)coeff;
@@ -3662,6 +3718,7 @@ static void highbd_fwd_txfm_16x16_n2(int16_t* src_diff, TranLow* coeff, int diff
     svt_av1_fwd_txfm2d_16x16_N2(src_diff, dst_coeff, diff_stride, tx_type, bd);
 }
 
+#if CONFIG_ENABLE_TX_PF_ALL
 static void highbd_fwd_txfm_8x8_n2(int16_t* src_diff, TranLow* coeff, int diff_stride, TxfmParam* txfm_param) {
     int32_t*     dst_coeff = (int32_t*)coeff;
     const TxType tx_type   = txfm_param->tx_type;
@@ -3707,16 +3764,19 @@ static void highbd_fwd_txfm_4x16_n2(int16_t* src_diff, TranLow* coeff, int diff_
     int32_t* dst_coeff = (int32_t*)coeff;
     svt_av1_fwd_txfm2d_4x16(src_diff, dst_coeff, diff_stride, txfm_param->tx_type, txfm_param->bd);
 }
+#endif // CONFIG_ENABLE_TX_PF_ALL
 
 static void highbd_fwd_txfm_16x4_n2(int16_t* src_diff, TranLow* coeff, int diff_stride, TxfmParam* txfm_param) {
     int32_t* dst_coeff = (int32_t*)coeff;
     svt_av1_fwd_txfm2d_16x4_N2(src_diff, dst_coeff, diff_stride, txfm_param->tx_type, txfm_param->bd);
 }
 
+#if CONFIG_ENABLE_TX_PF_ALL
 static void highbd_fwd_txfm_8x32_n2(int16_t* src_diff, TranLow* coeff, int diff_stride, TxfmParam* txfm_param) {
     int32_t* dst_coeff = (int32_t*)coeff;
     svt_av1_fwd_txfm2d_8x32_N2(src_diff, dst_coeff, diff_stride, txfm_param->tx_type, txfm_param->bd);
 }
+#endif // CONFIG_ENABLE_TX_PF_ALL
 
 static void highbd_fwd_txfm_32x8_n2(int16_t* src_diff, TranLow* coeff, int diff_stride, TxfmParam* txfm_param) {
     int32_t* dst_coeff = (int32_t*)coeff;
@@ -3904,6 +3964,7 @@ void svt_av1_highbd_fwd_txfm_n2(int16_t* src_diff, TranLow* coeff, int diff_stri
     assert(av1_ext_tx_used[txfm_param->tx_set_type][txfm_param->tx_type]);
     const TxSize tx_size = txfm_param->tx_size;
     switch (tx_size) {
+#if CONFIG_ENABLE_TX_PF_ALL
     case TX_64X64:
         highbd_fwd_txfm_64x64_n2(src_diff, coeff, diff_stride, txfm_param);
         break;
@@ -3922,9 +3983,11 @@ void svt_av1_highbd_fwd_txfm_n2(int16_t* src_diff, TranLow* coeff, int diff_stri
     case TX_32X32:
         highbd_fwd_txfm_32x32_n2(src_diff, coeff, diff_stride, txfm_param);
         break;
+#endif // CONFIG_ENABLE_TX_PF_ALL
     case TX_16X16:
         highbd_fwd_txfm_16x16_n2(src_diff, coeff, diff_stride, txfm_param);
         break;
+#if CONFIG_ENABLE_TX_PF_ALL
     case TX_8X8:
         highbd_fwd_txfm_8x8_n2(src_diff, coeff, diff_stride, txfm_param);
         break;
@@ -3952,12 +4015,15 @@ void svt_av1_highbd_fwd_txfm_n2(int16_t* src_diff, TranLow* coeff, int diff_stri
     case TX_4X16:
         highbd_fwd_txfm_4x16_n2(src_diff, coeff, diff_stride, txfm_param);
         break;
+#endif // CONFIG_ENABLE_TX_PF_ALL
     case TX_16X4:
         highbd_fwd_txfm_16x4_n2(src_diff, coeff, diff_stride, txfm_param);
         break;
+#if CONFIG_ENABLE_TX_PF_ALL
     case TX_8X32:
         highbd_fwd_txfm_8x32_n2(src_diff, coeff, diff_stride, txfm_param);
         break;
+#endif // CONFIG_ENABLE_TX_PF_ALL
     case TX_32X8:
         highbd_fwd_txfm_32x8_n2(src_diff, coeff, diff_stride, txfm_param);
         break;
@@ -4034,6 +4100,14 @@ void svt_av1_highbd_fwd_txfm(int16_t* src_diff, TranLow* coeff, int diff_stride,
     }
 }
 
+// Callers read only the first 4 coefficient rows (the SIMD versions write only those).
+void svt_av1_fwd_txfm2d_16x16_N4_sub_dct_c(const uint8_t* src, uint32_t src_stride, const uint8_t* pred,
+                                           uint32_t pred_stride, int32_t* coeff) {
+    DECLARE_ALIGNED(32, int16_t, diff[16 * 16]);
+    svt_aom_subtract_block_c(16, 16, diff, 16, src, src_stride, pred, pred_stride);
+    svt_aom_transform_two_d_16x16_N4_c(diff, coeff, 16, DCT_DCT, EB_EIGHT_BIT);
+}
+
 void svt_av1_wht_fwd_txfm(int16_t* src_diff, int bw, int32_t* coeff, TxSize tx_size, TxCoeffShape pf_shape,
                           int bit_depth, int is_hbd) {
     TxfmParam txfm_param;
@@ -4052,7 +4126,12 @@ void svt_av1_wht_fwd_txfm(int16_t* src_diff, int bw, int32_t* coeff, TxSize tx_s
         svt_av1_highbd_fwd_txfm_n2(src_diff, coeff, bw, &txfm_param);
         break;
     default:
+#if CONFIG_ENABLE_TPL_HQ
         svt_av1_highbd_fwd_txfm(src_diff, coeff, bw, &txfm_param);
+#else
+        // CONFIG_ENABLE_TPL_HQ: TPL params levels 4/5 use the N2/N4 shapes only.
+        assert(0);
+#endif
     }
 }
 

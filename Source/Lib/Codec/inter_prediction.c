@@ -369,8 +369,8 @@ void svt_av1_convolve_2d_sr_c(const uint8_t* src, int32_t src_stride, uint8_t* d
             }
             assert(0 <= sum && sum < (1 << (offset_bits + 2)));
             int16_t res             = (ConvBufType)(ROUND_POWER_OF_TWO(sum, conv_params->round_1) -
-                                        ((1 << (offset_bits - conv_params->round_1)) +
-                                         (1 << (offset_bits - conv_params->round_1 - 1))));
+                                                    ((1 << (offset_bits - conv_params->round_1)) +
+                                                     (1 << (offset_bits - conv_params->round_1 - 1))));
             dst[y * dst_stride + x] = (uint8_t)clip_pixel_highbd(ROUND_POWER_OF_TWO(res, bits), 8);
         }
     }
@@ -1287,9 +1287,57 @@ void svt_inter_predictor_pd0(const uint8_t* src, int32_t src_stride, uint8_t* ds
     }
 }
 
+#if (defined(ARCH_AARCH64) || defined(ARCH_X86_64)) && CONFIG_ENABLE_HIGH_BIT_DEPTH
+bool svt_aom_try_highbd_fullpel_split(const uint8_t* src, const uint8_t* src_2b, int src_stride, uint16_t* dst,
+                                      int dst_stride, int w, int h, const SubpelParams* subpel, ConvolveParams* params,
+                                      int bd) {
+    // Match the unscaled copy dispatch; keep --asm restrictions and uncommon
+    // round configurations on the original pack/convolve path.
+#if defined(ARCH_X86_64)
+    if (svt_av1_highbd_jnt_convolve_2d_copy != svt_av1_highbd_jnt_convolve_2d_copy_avx2) {
+        return false;
+    }
+#else
+    if (svt_av1_highbd_jnt_convolve_2d_copy != svt_av1_highbd_jnt_convolve_2d_copy_neon) {
+        return false;
+    }
+#endif
+    if (bd != EB_TEN_BIT || !src_2b || subpel->subpel_x || subpel->subpel_y || has_scale(subpel->xs, subpel->ys) ||
+        !(w == 2 || w == 4 || (w > 0 && !(w & 7))) || h <= 0) {
+        return false;
+    }
+    if (params->is_compound && (params->round_0 != ROUND0_BITS || params->round_1 != COMPOUND_ROUND1_BITS)) {
+        return false;
+    }
+    if (params->do_average && params->use_jnt_comp_avg &&
+        (params->fwd_offset < 0 || params->bck_offset < 0 || params->fwd_offset + params->bck_offset != 16)) {
+        return false;
+    }
+#if defined(ARCH_X86_64)
+#if EN_AVX512_SUPPORT
+    if (w >= 32 && svt_pack2d_16_bit_src_mul4 == svt_enc_msb_pack2d_avx512) {
+        svt_aom_highbd_10_fullpel_split_avx512(src, src_stride, src_2b, src_stride, dst, dst_stride, w, h, params);
+        return true;
+    }
+#endif
+    svt_aom_highbd_10_fullpel_split_avx2(src, src_stride, src_2b, src_stride, dst, dst_stride, w, h, params);
+#else
+    svt_aom_highbd_10_fullpel_split_neon(src, src_stride, src_2b, src_stride, dst, dst_stride, w, h, params);
+#endif
+    return true;
+}
+#endif
+
 void svt_inter_predictor_light_pd1(uint8_t* src, uint8_t* src_2b, int32_t src_stride, uint8_t* dst, int32_t dst_stride,
                                    int32_t w, int32_t h, InterpFilters interp_filters, SubpelParams* subpel_params,
                                    ConvolveParams* conv_params, int32_t bd) {
+#if (defined(ARCH_AARCH64) || defined(ARCH_X86_64)) && CONFIG_ENABLE_HIGH_BIT_DEPTH
+    if (svt_aom_try_highbd_fullpel_split(
+            src, src_2b, src_stride, (uint16_t*)dst, dst_stride, w, h, subpel_params, conv_params, bd)) {
+        return;
+    }
+#endif
+
     InterpFilterParams filter_params_x, filter_params_y;
     av1_get_convolve_filter_params(interp_filters, &filter_params_x, &filter_params_y, w, h);
     const int32_t is_scaled = has_scale(subpel_params->xs, subpel_params->ys);
@@ -1302,7 +1350,34 @@ void svt_inter_predictor_light_pd1(uint8_t* src, uint8_t* src_2b, int32_t src_st
         DECLARE_ALIGNED(16, uint16_t, src16[PACKED_BUFFER_SIZE * 4]);
         int32_t src_stride16;
         // pack the reference into temp 16bit buffer
-        uint8_t  offset       = INTERPOLATION_OFFSET;
+        uint8_t  offset_x       = INTERPOLATION_OFFSET;
+        uint8_t  offset_y       = INTERPOLATION_OFFSET;
+        uint32_t packed_extra_x = 2 * offset_x;
+#if defined(ARCH_AARCH64) || defined(ARCH_X86_64)
+        const bool compound = conv_params->is_compound;
+#if defined(ARCH_X86_64)
+        const aom_highbd_convolve_fn_t filter = svt_aom_convolveHbd[1][1][compound];
+        const bool                     compact_filter =
+#if EN_AVX512_SUPPORT
+            filter == (compound ? svt_av1_highbd_jnt_convolve_2d_avx512 : svt_av1_highbd_convolve_2d_sr_avx512) ||
+#endif
+            filter == (compound ? svt_av1_highbd_jnt_convolve_2d_avx2 : svt_av1_highbd_convolve_2d_sr_avx2);
+        // The AVX2 horizontal load uses three left and five right samples.
+        const int left_border = 3;
+#else
+        const bool compact_filter = svt_aom_convolveHbd[1][1][compound] ==
+            (compound ? svt_av1_highbd_jnt_convolve_2d_neon : svt_av1_highbd_convolve_2d_sr_neon);
+        const int left_border = 4;
+#endif
+        const bool use_compact = compact_filter && !is_scaled && bd == EB_TEN_BIT && w >= 8 && !(w & 7) && h >= 4 &&
+            !(h & 3) && filter_params_x.taps == SUBPEL_TAPS && filter_params_y.taps == SUBPEL_TAPS &&
+            (subpel_params->subpel_x >> SCALE_EXTRA_BITS) && (subpel_params->subpel_y >> SCALE_EXTRA_BITS);
+        if (use_compact) {
+            offset_x       = left_border;
+            offset_y       = 4;
+            packed_extra_x = 8;
+        }
+#endif
         uint32_t width_scale  = 1;
         uint32_t height_scale = 1;
         if (is_scaled) {
@@ -1310,21 +1385,36 @@ void svt_inter_predictor_light_pd1(uint8_t* src, uint8_t* src_2b, int32_t src_st
             height_scale = subpel_params->ys != SCALE_SUBPEL_SHIFTS ? 2 : 1;
         }
         // optimize stride from MAX_SB_SIZE to bwidth to minimum the block buffer size
-        src_stride16 = w * width_scale + (offset << 1);
+        src_stride16 = w * width_scale + packed_extra_x;
         // 16-byte align of src16
         if (src_stride16 % 8) {
             src_stride16 = ALIGN_POWER_OF_TWO(src_stride16, 3);
         }
 
-        svt_aom_pack_block(src - offset - (offset * src_stride),
-                           src_stride,
-                           src_2b - offset - (offset * src_stride),
-                           src_stride,
-                           src16,
-                           src_stride16,
-                           w * width_scale + (offset << 1),
-                           h * height_scale + (offset << 1));
-        uint16_t* src_10b = src16 + offset + (offset * src_stride16);
+#if defined(ARCH_AARCH64) && CONFIG_ENABLE_HIGH_BIT_DEPTH
+        if (use_compact) {
+            svt_enc_msb_pack2d_neon(src - offset_x - offset_y * src_stride,
+                                    src_stride,
+                                    src_2b - offset_x - offset_y * src_stride,
+                                    src16,
+                                    src_stride,
+                                    src_stride16,
+                                    w + 2 * offset_x,
+                                    h + 2 * offset_y);
+        } else {
+#endif
+            svt_aom_pack_block(src - offset_x - (offset_y * src_stride),
+                               src_stride,
+                               src_2b - offset_x - (offset_y * src_stride),
+                               src_stride,
+                               src16,
+                               src_stride16,
+                               w * width_scale + packed_extra_x,
+                               h * height_scale + (offset_y << 1));
+#if defined(ARCH_AARCH64) && CONFIG_ENABLE_HIGH_BIT_DEPTH
+        }
+#endif
+        uint16_t* src_10b = src16 + offset_x + (offset_y * src_stride16);
         uint16_t* dst16   = (uint16_t*)dst;
 
         if (is_scaled) {
@@ -2034,6 +2124,8 @@ int32_t svt_aom_get_wedge_bits_lookup(BlockSize bsize) {
 }
 
 const uint8_t* svt_aom_get_contiguous_soft_mask(int wedge_index, int wedge_sign, BlockSize bsize) {
+    // masks is a WedgeMasksType* (array of uint8_t*), so this is a pointer; cppcheck misreads the typedef
+    // cppcheck-suppress CastIntegerToAddressAtReturn
     return wedge_params_lookup[bsize].masks[wedge_sign][wedge_index];
 }
 
@@ -2203,11 +2295,14 @@ static void init_wedge_masks() {
             const uint8_t* mask;
             mask = get_wedge_mask_inplace(w, 0, bsize);
             aom_convolve_copy_c(mask, MASK_PRIMARY_STRIDE, dst, bw, NULL, 0, NULL, 0, bw, bh);
+            // masks[k][w] is a uint8_t* (WedgeMasksType); cppcheck misreads the typedef
+            // cppcheck-suppress AssignmentAddressToInteger
             wedge_params->masks[0][w] = dst;
             dst += bw * bh;
 
             mask = get_wedge_mask_inplace(w, 1, bsize);
             aom_convolve_copy_c(mask, MASK_PRIMARY_STRIDE, dst, bw, NULL, 0, NULL, 0, bw, bh);
+            // cppcheck-suppress AssignmentAddressToInteger
             wedge_params->masks[1][w] = dst;
             dst += bw * bh;
         }

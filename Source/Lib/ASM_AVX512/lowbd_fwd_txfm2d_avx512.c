@@ -282,9 +282,9 @@ static INLINE void btf16_0_x32(int16_t w0, int16_t w1, __m512i in0, __m512i in1,
     const __m512i lo  = _mm512_unpacklo_epi16(in0, in1);
     const __m512i hi  = _mm512_unpackhi_epi16(in0, in1);
     *o0               = _mm512_packs_epi32(_mm512_srai_epi32(_mm512_add_epi32(_mm512_madd_epi16(lo, wp0), rnd), bit),
-                             _mm512_srai_epi32(_mm512_add_epi32(_mm512_madd_epi16(hi, wp0), rnd), bit));
+                                           _mm512_srai_epi32(_mm512_add_epi32(_mm512_madd_epi16(hi, wp0), rnd), bit));
     *o1               = _mm512_packs_epi32(_mm512_srai_epi32(_mm512_add_epi32(_mm512_madd_epi16(lo, wp1), rnd), bit),
-                             _mm512_srai_epi32(_mm512_add_epi32(_mm512_madd_epi16(hi, wp1), rnd), bit));
+                                           _mm512_srai_epi32(_mm512_add_epi32(_mm512_madd_epi16(hi, wp1), rnd), bit));
 }
 
 // btf_32_type1(w0,w1,in0,in1) == btf_32_type0(w1,w0,in1,in0)
@@ -312,24 +312,24 @@ static void fdct64_x32_avx512(const __m512i* in, __m512i* output, int cos_bit) {
     const int16_t  c8 = (int16_t)cospi[8], c56 = (int16_t)cospi[56], c40 = (int16_t)cospi[40], c24 = (int16_t)cospi[24];
     const int16_t  c4 = (int16_t)cospi[4], c60 = (int16_t)cospi[60], c36 = (int16_t)cospi[36], c28 = (int16_t)cospi[28];
     const int16_t  c20 = (int16_t)cospi[20], c44 = (int16_t)cospi[44], c52 = (int16_t)cospi[52],
-                  c12 = (int16_t)cospi[12];
-    const int16_t c2 = (int16_t)cospi[2], c62 = (int16_t)cospi[62], c34 = (int16_t)cospi[34], c30 = (int16_t)cospi[30];
-    const int16_t c46 = (int16_t)cospi[46], c18 = (int16_t)cospi[18], c50 = (int16_t)cospi[50],
-                  c14 = (int16_t)cospi[14];
-    const int16_t c54 = (int16_t)cospi[54], c10 = (int16_t)cospi[10], c42 = (int16_t)cospi[42],
-                  c22 = (int16_t)cospi[22];
-    const int16_t c38 = (int16_t)cospi[38], c26 = (int16_t)cospi[26], c58 = (int16_t)cospi[58], c6 = (int16_t)cospi[6];
-    const int16_t c63 = (int16_t)cospi[63], c1 = (int16_t)cospi[1], c31 = (int16_t)cospi[31], c33 = (int16_t)cospi[33];
-    const int16_t c47 = (int16_t)cospi[47], c17 = (int16_t)cospi[17], c49 = (int16_t)cospi[49],
-                  c15 = (int16_t)cospi[15];
-    const int16_t c55 = (int16_t)cospi[55], c9 = (int16_t)cospi[9], c41 = (int16_t)cospi[41], c23 = (int16_t)cospi[23];
-    const int16_t c39 = (int16_t)cospi[39], c25 = (int16_t)cospi[25], c57 = (int16_t)cospi[57], c7 = (int16_t)cospi[7];
-    const int16_t c59 = (int16_t)cospi[59], c5 = (int16_t)cospi[5], c37 = (int16_t)cospi[37], c27 = (int16_t)cospi[27];
-    const int16_t c43 = (int16_t)cospi[43], c21 = (int16_t)cospi[21], c53 = (int16_t)cospi[53],
-                  c11 = (int16_t)cospi[11];
-    const int16_t c51 = (int16_t)cospi[51], c13 = (int16_t)cospi[13], c19 = (int16_t)cospi[19],
-                  c45 = (int16_t)cospi[45];
-    const int16_t c35 = (int16_t)cospi[35], c29 = (int16_t)cospi[29], c3 = (int16_t)cospi[3], c61 = (int16_t)cospi[61];
+                   c12 = (int16_t)cospi[12];
+    const int16_t  c2 = (int16_t)cospi[2], c62 = (int16_t)cospi[62], c34 = (int16_t)cospi[34], c30 = (int16_t)cospi[30];
+    const int16_t  c46 = (int16_t)cospi[46], c18 = (int16_t)cospi[18], c50 = (int16_t)cospi[50],
+                   c14 = (int16_t)cospi[14];
+    const int16_t  c54 = (int16_t)cospi[54], c10 = (int16_t)cospi[10], c42 = (int16_t)cospi[42],
+                   c22 = (int16_t)cospi[22];
+    const int16_t  c38 = (int16_t)cospi[38], c26 = (int16_t)cospi[26], c58 = (int16_t)cospi[58], c6 = (int16_t)cospi[6];
+    const int16_t  c63 = (int16_t)cospi[63], c1 = (int16_t)cospi[1], c31 = (int16_t)cospi[31], c33 = (int16_t)cospi[33];
+    const int16_t  c47 = (int16_t)cospi[47], c17 = (int16_t)cospi[17], c49 = (int16_t)cospi[49],
+                   c15 = (int16_t)cospi[15];
+    const int16_t  c55 = (int16_t)cospi[55], c9 = (int16_t)cospi[9], c41 = (int16_t)cospi[41], c23 = (int16_t)cospi[23];
+    const int16_t  c39 = (int16_t)cospi[39], c25 = (int16_t)cospi[25], c57 = (int16_t)cospi[57], c7 = (int16_t)cospi[7];
+    const int16_t  c59 = (int16_t)cospi[59], c5 = (int16_t)cospi[5], c37 = (int16_t)cospi[37], c27 = (int16_t)cospi[27];
+    const int16_t  c43 = (int16_t)cospi[43], c21 = (int16_t)cospi[21], c53 = (int16_t)cospi[53],
+                   c11 = (int16_t)cospi[11];
+    const int16_t  c51 = (int16_t)cospi[51], c13 = (int16_t)cospi[13], c19 = (int16_t)cospi[19],
+                   c45 = (int16_t)cospi[45];
+    const int16_t  c35 = (int16_t)cospi[35], c29 = (int16_t)cospi[29], c3 = (int16_t)cospi[3], c61 = (int16_t)cospi[61];
 
     __m512i x1[64];
     for (int i = 0; i < 32; i++) {
@@ -606,6 +606,62 @@ void svt_lbd_fwd_col64_avx512(const int16_t* input, uint32_t stride, __m512i* ou
             out[p * 4 + 2 * g2 + 1] = _mm512_cvtepi16_epi32(hi);
         }
     }
+}
+
+// The caller has bounded the input to [-255,255]. If the rounded column
+// pass also fits that range, both DCTs can run on 32 word lanes. Otherwise
+// hand the already rounded columns to the wide row pass.
+bool svt_fwd_packed_64x64_energy_avx512(const int16_t* src, uint32_t stride, int32_t* coeff, __m512i* wide,
+                                        uint64_t* energy) {
+    __m512i col[2][64], in[64], out[64], magnitude = _mm512_setzero_si512();
+    for (int half = 0; half < 2; ++half) {
+        for (int y = 0; y < 64; ++y) {
+            in[y] = _mm512_loadu_si512(src + y * stride + half * 32);
+        }
+        fdct64_x32_avx512(in, out, 13);
+        for (int y = 0; y < 64; ++y) {
+            col[half][y] = _mm512_mulhrs_epi16(out[y], _mm512_set1_epi16(8192));
+            magnitude    = _mm512_or_si512(magnitude, _mm512_abs_epi16(col[half][y]));
+        }
+    }
+    if (_mm512_test_epi16_mask(magnitude, _mm512_set1_epi16(-256))) {
+        for (int y = 0; y < 64; ++y) {
+            for (int half = 0; half < 2; ++half) {
+                const __m512i v            = col[half][y];
+                wide[4 * y + 2 * half]     = _mm512_cvtepi16_epi32(_mm512_castsi512_si256(v));
+                wide[4 * y + 2 * half + 1] = _mm512_cvtepi16_epi32(_mm512_extracti64x4_epi64(v, 1));
+            }
+        }
+        return false;
+    }
+    __m512i total = _mm512_setzero_si512();
+    for (int y = 0; y < 64; y += 32) {
+        transpose_32x32_epi16_avx512(col[0] + y, in);
+        transpose_32x32_epi16_avx512(col[1] + y, in + 32);
+        fdct64_x32_avx512(in, out, 10);
+        if (!y) {
+            for (int x = 0; x < 32; ++x) {
+                out[x] = _mm512_mulhrs_epi16(out[x], _mm512_set1_epi16(8192));
+            }
+            transpose_32x32_epi16_avx512(out, in);
+            for (int r = 0; r < 32; ++r) {
+                _mm512_storeu_si512(coeff + r * 32, _mm512_cvtepi16_epi32(_mm512_castsi512_si256(in[r])));
+                _mm512_storeu_si512(coeff + r * 32 + 16, _mm512_cvtepi16_epi32(_mm512_extracti64x4_epi64(in[r], 1)));
+            }
+        }
+        for (int x = y ? 0 : 32; x < 64; x += 16) {
+            __m512i sum = _mm512_setzero_si512();
+            for (int i = 0; i < 16; ++i) {
+                const __m512i v = _mm512_mulhrs_epi16(out[x + i], _mm512_set1_epi16(8192));
+                sum             = _mm512_add_epi32(sum, _mm512_madd_epi16(v, v));
+            }
+            total = _mm512_add_epi64(
+                total,
+                _mm512_add_epi64(_mm512_srli_epi64(sum, 32), _mm512_and_si512(sum, _mm512_set1_epi64(UINT32_MAX))));
+        }
+    }
+    *energy = _mm512_reduce_add_epi64(total);
+    return true;
 }
 
 // 32x64 column pass: fdct64 on 32 columns (1 group), shift[0]=0, >>2 (shift[1]).

@@ -37,9 +37,8 @@ if(MSVC)
 endif()
 
 set(all_files
-    ac_bias_avx2.c
     hadamard_path_avx2.c
-    hadamard_path_avx2.h
+    hadamard_avx.h
     aom_subpixel_8t_intrin_avx2.c
     av1_inv_txfm_avx2.c
     av1_inv_txfm_avx2.h
@@ -56,6 +55,7 @@ set(all_files
     convolve_avx2.c
     convolve_avx2.h
     corner_match_avx2.c
+    dlf_quad_intrin_avx2.c
     encodetxb_avx2.c
     fft_avx2.c
     highbd_convolve_2d_avx2.c

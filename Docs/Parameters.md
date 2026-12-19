@@ -28,7 +28,7 @@ The encoder parameters are listed in this table below along with their
 | **StatFile**                       | --stat-file          | any string   | None          | PSNR / SSIM per picture stat output file path, requires `--enable-stat-report 1`                                  |
 | **Progress**                       | --progress           | [0-2]        | 1             | Verbosity of the output [0: no progress is printed, 1: default output, 2: detailed output]                        |
 | **NoProgress**                     | --no-progress        | [0-1]        | 0             | Do not print out progress [1: `--progress 0`, 0: `--progress 1`]                                                  |
-| **EncoderMode**                    | --preset             | [-3-13]      | 4             | Encoder preset, presets < 0 are for research purposes. Higher presets means faster encodes, but with a quality tradeoff |
+| **EncoderMode**                    | --preset             | [-3-13]      | 4             | Encoder preset, presets < 0 are for research purposes. Higher presets means faster encodes, but with a quality tradeoff. Capped at 11 for VOD (9 for random access at 4K and above), 9 for still images, and [7-13] with `--rtc 1` (13 is experimental) |
 | **SvtAv1Params**                   | --svtav1-params      | any string   | None          | Colon-separated list of `key=value` pairs of parameters with keys based on command line options without `--`      |
 
 #### Usage of **SvtAv1Params**
@@ -64,6 +64,7 @@ For more information on valid values for specific keys, refer to the [EbEncSetti
 | **BufferedInput**                | --nb                        | [-1, 1-`(2^31)-1`]             | -1          | Buffer `n` input frames into memory and use them to encode. Only buffered frames will be encoded.             |
 | **EncoderColorFormat**           | --color-format              | [0-3]                          | 1           | Color format, yuv420 and yuv444 are supported. [0: yuv400, 1: yuv420, 2: yuv422, 3: yuv444]                   |
 | **Profile**                      | --profile                   | [0-2]                          | 0           | Bitstream profile [0: main, 1: high, 2: professional]                                                         |
+| **Tier**                         | --tier                      | [0-1]                          | 0           | Bitstream tier [0: main, 1: high]                                                                             |
 | **Level**                        | --level                     | [0,2.0-7.3]                    | 0           | Bitstream level, defined in A.3 of the av1 spec [0: auto]                                                     |
 | **FrameRateNumerator**           | --fps-num                   | [0-2^32-1]                     | 60000       | Input video frame rate numerator                                                                              |
 | **FrameRateDenominator**         | --fps-denom                 | [0-2^32-1]                     | 1000        | Input video frame rate denominator                                                                            |
@@ -73,7 +74,7 @@ For more information on valid values for specific keys, refer to the [EbEncSetti
 | **StatReport**                   | --enable-stat-report        | [0-1]                          | 0           | Calculates and outputs PSNR SSIM metrics at the end of encoding                                               |
 | **Asm**                          | --asm                       | [0-11, c-max]                  | max         | Limit assembly instruction set [c, mmx, sse, sse2, sse3, ssse3, sse4_1, sse4_2, avx, avx2, avx512, avx512icl, max] for x86 platforms, [c, neon, crc32, neon_dotprod, neon_i8mm, sve, sve2] for Arm platforms. |
 | **LevelOfParallelism**           | --lp                        | [0, 6]                         | 0           | Controls the number of threads to create and the number of picture buffers to allocate (higher level means more parallelism). 0 means choose level based on machine core count. Refer to Appendix A.1 |
-| **FastDecode**                   | --fast-decode               | [0,2]                          | 0           | Tune settings to output bitstreams that can be decoded faster, [0 = OFF, 1,2 = levels for decode-targeted optimization (2 yields faster decoder speed)]. Defaults to 5 temporal layers structure but may override with --hierarchical-levels|
+| **FastDecode**                   | --fast-decode               | [0,3]                          | 0           | Tune settings to output bitstreams that can be decoded faster, [0 = OFF, 1,2 = levels for decode-targeted optimization (2 yields faster decoder speed), 3 = experimental, needs the ENABLE_FAST_DECODE_3 build option: 2 plus, for still images (--avif 1), CDEF and loop restoration off, quantization matrices on (luma 5, chroma 4), key-frame lambda scale 192, filter intra off and decoder-complexity RD terms; options set on the command line or through svt_av1_enc_parse_parameter() win (API callers assigning default values directly mark them in fast_decode_user_opts), other encodes behave as 2]. Defaults to 5 temporal layers structure but may override with --hierarchical-levels|
 | **Tune**                         | --tune                      | [0-6]                          | 1           | Optimize the encoding process for different desired outcomes [0 = VQ (video and still image), 1 = PSNR (video and still image), 2 = SSIM (video and still image), 3 = IQ (still image only), 4 = MS-SSIM (video and still image), 5 = VMAF (video only), 6 = Film Grain]  |
 | **AdaptiveFilmGrain**            | --adaptive-film-grain       | [0,1]                          | 1           | Allows film grain synthesis to be sourced from different block sizes depending on resolution                  |
 | **MaxTxSize**                    | --max-tx-size               | [32,64]                        | 64          | Restricts use of block transform sizes to the specified value                                                 |
@@ -93,7 +94,7 @@ For more information on valid values for specific keys, refer to the [EbEncSetti
 | **UseQpFile**                    | --use-q-file                     | [0-1]      | 0           | Overwrite the encoder default picture based QP assignments and use QP values from `--qp-file`                                                        |
 | **QpFile**                       | --qpfile                         | any string | Null        | Path to a file containing per picture QP value                                                                                                       |
 | **MaxQpAllowed**                 | --max-qp                         | [0-63]     | 63          | Maximum quantizer (lowest quality)                                                                                                                   |
-| **MinQpAllowed**                 | --min-qp                         | [0-63]     | 0           | Minimum quantizer (highest quality)                                                                                                                  |
+| **MinQpAllowed**                 | --min-qp                         | [0-63]     | 4, 0        | Minimum quantizer (highest quality) [default: 4 for VBR and CBR, 0 for CRF and CQP]                                                                                                                  |
 | **EnableVarianceBoost**          | --enable-variance-boost          | [0-1]      | 1           | Enable Variance Boost                                                                                                                                |
 | **VarianceBoostStrength**        | --variance-boost-strength        | [1-4]      | 2           | Set variance curve strength for Variance Boost feature [1: mild, 2: gentle [Default], 3: medium, 4: aggressive]                                      |
 | **VarianceOctile**               | --variance-octile                | [1-8]      | 5           | Set variance algorithm 8x8 block selectivity level [1: 1st octile, 4: median, 5: 5th octile [Default], 8: maximum]                                   |
@@ -128,6 +129,8 @@ For more information on valid values for specific keys, refer to the [EbEncSetti
 | **MinSectionPct**                | --minsection-pct                 | [0-100]    | 0           | GOP min bitrate (expressed as a percentage of the target rate)                                                                                       |
 | **MaxSectionPct**                | --maxsection-pct                 | [0-10000]  | 2000        | GOP max bitrate (expressed as a percentage of the target rate)                                                                                       |
 | **GopConstraintRc**              | --gop-constraint-rc              | [0-1]      | 0           | Constrains the rate control to match the target rate for each GoP [0 = OFF, 1 = ON]                                                                  |
+| **MaxIntraBitratePct**          | --max-intra-bitrate-pct          | [0- ]      | 300         | Maximum bitrate for intra frames as a percentage of the target bitrate, 0 means no limit |
+| **MaxInterBitratePct**          | --max-inter-bitrate-pct          | [0- ]      | 0           | Maximum bitrate for inter frames as a percentage of the target bitrate, 0 means no limit |
 | **EnableQM**                     | --enable-qm                      | [0-1]      | 1           | Enable quantisation matrices                                                                                                                         |
 | **MinQmLevel**                   | --qm-min                         | [0-15]     | 6           | Min quant matrix flatness                                                                                                                            |
 | **MaxQmLevel**                   | --qm-max                         | [0-15]     | 10          | Max quant matrix flatness                                                                                                                            |
@@ -135,10 +138,11 @@ For more information on valid values for specific keys, refer to the [EbEncSetti
 | **MaxChromaQmLevel**             | --chroma-qm-max                  | [0-15]     | 15          | Max chroma quant matrix flatness                                                                                                                     |
 | **LambdaScaleFactors**           | --lambda-scale-factors           | [0- ]      | '128,.,128' | list of scale factors for lambda values used for different SvtAv1FrameUpdateType, separated by `,` divide by 128 is the actual scale factor in float |
 | **RoiMapFile**                   | --roi-map-file                   | any string | Null        | Path to a file containing picture based QP offset map                                                                                                |
-| **TemporalFilteringStrength**    | --tf-strength                    | [0-4]      | 1           | Manually adjust temporal filtering strength. Higher values = stronger temporal filtering                                                             |
+| **RoiMapBlockSize**               | --roi-map-block-size              | 16 or 64   | 64          | Width and height in pixels of each ROI map entry                                                                                                    |
+| **TemporalFilteringStrength**    | --tf-strength                    | [0-4]      | 1           | Manual temporal filtering strength for inter frames in modes 1 and 3                                                                                 |
 | **LuminanceQpBias**              | --luminance-qp-bias              | [0-100]    | 0           | Adjusts a frame's QP based on its average luma value                                                                                                 |
 | **Sharpness**                    | --sharpness                      | [-7-7]     | 1           | Bias towards decreased/increased sharpness                                                                                                           |
-| **KFTemporalFilteringStrength**  | --kf-tf-strength                 | [0-4]      | 1           | Manually adjust alt-ref temporal filtering strengh on keyframes. Higher values = stronger alt-ref temporal filtering                                 |
+| **KeyframeTemporalFilteringStrength** | --kf-tf-strength                 | [0-4]      | 1           | Manual temporal filtering strength for keyframes in modes 1 and 3                                                                                    |
 | **AltLambdaFactors**             | --alt-lambda-factors             | [0-1]      | 1           | Use alternative RDO lambda factors (from SVT-AV1 3.0.2)                                                                                              |
 
 ### **UseFixedQIndexOffsets** and more information
@@ -226,12 +230,15 @@ In some applications such as AR / VR, identifying the ROI (Region Of Interest) h
 usage where it's needed. This is realized by allowing applications to pass a picture based ROI map to the encoder.
 
 The QP Offset Map file contains one or more picture based QP offset maps. Every line consists of a frame number and
-the QP offsets for each 64x64 block set in a row-by-row order. Below is an example ROI map file for a 352x288 content:
+the QP offsets for each ROI block set in a row-by-row order. Each offset must be in [-255, 255], and each line
+contains `ceil(width / block-size) * ceil(height / block-size)` offsets after the frame number. The default block
+size is 64x64; set `--roi-map-block-size 16` to provide finer 16x16 maps. Below is an example ROI map file for a
+352x288 content using the default block size:
 ```bash
 0 12 -32 -32 -32 -32 -32 12 -32 -32 -32 -32 -32 16 16 16 16 16 16 16 16 16 16 16 16 16 16 16 16 16 16
 ```
 
-The encoder uses alternate quantizer segment feature to set block level qindex and uses alternate loop filter segment feature to set loop filter strength level.
+The encoder uses alternate quantizer segment feature to set block level qindex and uses alternate loop filter segment feature to set loop filter strength level. AV1 supports at most eight segment QP offsets per frame. If the map contains more than eight distinct offsets, SVT-AV1 groups map entries by population and uses each group's weighted median offset as its segment value.
 When both AQ mode 1 (variance base adaptive QP) and ROI are enabled, segment QP is decided by ROI map instead of by variance.
 
 An example command line is:
@@ -239,6 +246,37 @@ An example command line is:
 ```bash
 SvtAv1EncApp -i in.y4m -b out.ivf --roi-map-file roi_map.txt
 ```
+
+For a small 16x16 map example, first generate a one-frame 64x64 input with FFmpeg:
+
+```bash
+ffmpeg -f lavfi -i testsrc2=size=64x64:rate=1 -frames:v 1 -pix_fmt yuv420p roi-input.y4m
+```
+
+The 4x4 map below assigns offset -24 to the cell at column 1, row 1 (zero-based),
+covering pixels x=16..31 and y=16..31. The other 15 cells have offset 0.
+The leading 0 is the frame number; all 16 offsets must remain on the same line.
+
+```bash
+cat > roi-16x16.txt <<'EOF'
+0 0 0 0 0 0 -24 0 0 0 0 0 0 0 0 0 0
+EOF
+SvtAv1EncApp -i roi-input.y4m -b roi-16x16.ivf --roi-map-file roi-16x16.txt --roi-map-block-size 16 --preset 8 --lp 1
+```
+
+A second example uses the same input with 16 distinct offsets, from -8 to 7:
+
+```bash
+cat > roi-continuous.txt <<'EOF'
+0 -8 -7 -6 -5 -4 -3 -2 -1 0 1 2 3 4 5 6 7
+EOF
+SvtAv1EncApp -i roi-input.y4m -b roi-continuous.ivf --roi-map-file roi-continuous.txt --roi-map-block-size 16 --preset 8 --lp 1
+```
+
+Each offset occurs once, so the sorted offsets form eight groups of two entries.
+Each group's representative is its lower median, giving segment offsets
+`-8, -6, -4, -2, 0, 2, 4, 6`. For example, both -8 and -7 map to -8, while
+both 6 and 7 map to 6. Maps with at most eight distinct offsets keep their exact values.
 
 ### Multi-pass Options
 
@@ -266,7 +304,7 @@ SvtAv1EncApp -i in.y4m -b out.ivf --roi-map-file roi_map.txt
 | **IntraRefreshType**             | --irefresh-type       | [1-2]           | 2                 | Intra refresh type [1: FWD Frame (Open GOP), 2: KEY Frame (Closed GOP)]                                                                                      |
 | **SceneChangeDetection**         | --scd                 | [0-1]           | 0                 | Scene change detection control                                                                                                                               |
 | **Lookahead**                    | --lookahead           | [-1,0-120]      | -1                | Number of frames in the future to look ahead, beyond minigop, temporal filtering, and rate control [-1: auto]                                                |
-| **HierarchicalLevels**           | --hierarchical-levels | [0-5]           | <=M12:5 , else: 4 | Set hierarchical levels beyond the base layer [0: flat, 1: 2 temporal layers, 2: 3 temporal layers, 3: 4 temporal layers, 5: 6 temporal layers]              |
+| **HierarchicalLevels**           | --hierarchical-levels | [0-5]           | preset based      | Set hierarchical levels beyond the base layer [0: flat, 1: 2 temporal layers, 2: 3 temporal layers, 3: 4 temporal layers, 4: 5 temporal layers, 5: 6 temporal layers]; random access defaults to 5 (4 for VBR/CBR, M9 and above, 1080p and above at M8, or 8K), low delay to 3 (2 for CBR or M10 and above)              |
 | **PredStructure**                | --pred-struct         | [0-2]           | 2                 | Set prediction structure [0: all intra, 1: low delay, 2: random access]                                                                                      |
 | **ForceKeyFrames**               | --force-key-frames    | any string      | None              | Force key frames at the comma separated specifiers. `#f` for frames, `#.#s` for seconds                                                                      |
 | **EnableDg**                     | --enable-dg           | [0-1]           | 1                 | Enable Dynamic GoP. The algorithm changes the hierarchical structure based on the content                                                                    |
@@ -277,15 +315,15 @@ SvtAv1EncApp -i in.y4m -b out.ivf --roi-map-file roi_map.txt
 
 | **Configuration file parameter** | **Command line**           | **Range**      | **Default** | **Description**                                                                                                                                                       |
 |----------------------------------|----------------------------|----------------|-------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| **TileRow**                      | --tile-rows                | [0-6]          | 0           | Number of tile rows to use, `TileRow == log2(x)`, default changes per resolution                                                                                      |
-| **TileCol**                      | --tile-columns             | [0-4]          | 0           | Number of tile columns to use, `TileCol == log2(x)`, default changes per resolution                                                                                   |
+| **TileRow**                      | --tile-rows                | [0-6]          | 0           | Number of tile rows to use, `TileRow == log2(x)`                                                                                                                             |
+| **TileCol**                      | --tile-columns             | [0-4]          | 0           | Number of tile columns to use, `TileCol == log2(x)`                                                                                                                          |
 | **LoopFilterEnable**             | --enable-dlf               | [0-2]          | 1           | Deblocking loop filter control (1: enabled, 2: slower, more accurate filtering)                                                                                                                                       |
 | **CDEFLevel**                    | --enable-cdef              | [0-1]          | 1           | Enable Constrained Directional Enhancement Filter                                                                                                                     |
 | **CDEFScaling**                  | --cdef-scaling         | [1-30]         | 15          | Controls scaling of the CDEF strength computation                                                                                                                     |
 | **EnableRestoration**            | --enable-restoration       | [0-1]          | 1           | Enable loop restoration filter                                                                                                                                        |
 | **Mfmv**                         | --enable-mfmv              | [-1-1]         | -1          | Motion Field Motion Vector control [-1: auto]                                                                                                                         |
-| **EnableTF**                     | --enable-tf                | [0-2]          | 1           | Enable ALT-REF (temporally filtered) frames [0: off, 1: on, 2: adaptive]                                                                                              |
-| **EnableTfKey**                  | --enable-kf-tf             | [0-1]          | 1           | Enable MCTF for key frames [0: off, 1: on]                                                                                                                            |
+| **EnableTf**                     | --enable-tf                | [0-3]          | 1           | Temporal filtering mode [0: off, 1: manual, 2: adaptive, 3: manual on all temporal layers in random access]                                                           |
+| **EnableTfKey**                  | --enable-kf-tf             | [0-1]          | 1           | Allow temporal filtering on keyframes [0: off, 1: on]                                                                                                                 |
 | **EnableOverlays**               | --enable-overlays          | [0-1]          | 0           | Enable the insertion of overlayer pictures which will be used as an additional reference frame for the base layer picture                                             |
 | **ScreenContentMode**            | --scm                      | [0-3]          | 2           | Set screen content detection level [0: None, 1: Block Copy + Palette, 2: content adaptive, 3: content adaptive (anti-alias aware)]                                    |
 | **EnableIntraBC**                | --enable-intrabc           | [0-1]          | 1           | Enable Intra Block Copy [0: off, 1: on (preset-based)]                                                                                                                |
@@ -314,6 +352,7 @@ SvtAv1EncApp -i in.y4m -b out.ivf --roi-map-file roi_map.txt
 | **ResizeFrameKfDenoms**          | --frame-resz-kf-denoms     | [8-16]         | 8           | Frame scale denominator for key frames in event, in a list separated by ',', only applicable for mode == 4                                                            |
 | **ResizeFrameDenoms**            | --frame-resz-denoms        | [8-16]         | 8           | Frame scale denominator in event, in a list separated by ',', only applicable for mode == 4                                                                           |
 | **Avif**                         | --avif                     | [0-1]          | 0           | Enable still-picture coding optimizations for improved coding efficiency and reduced memory usage                                                                     |
+| **Lossless**                     | --lossless                 | [0-1]          | 0           | Enable lossless coding |
 
 
 #### **Super-Resolution**
@@ -573,11 +612,20 @@ This parameter allows advanced users to switch between four levels of quantizer 
 When enabled, the `--adaptive-film-grain` parameter adaptively varies the film grain blocksize based on the resolution of the input video. This often greatly improves the consistency of film grain in the output video, reducing grain patterns.
 Adaptive film grain is enabled by default.
 
-### `--tf-strength [0-4]`
-`--tf-strength` is a parameter that allows users to configure the strength of temporal filtering on alternate reference frames, with an offset for keyframes if using Tune 0 (VQ). Based on the material, this can be perceptually salient.
+### Temporal filtering modes
 
-### `--enable-tf 2`
-`--enable-tf 2` enables experimental adaptive TF strength modulation based on 64x64 block error. This is not always perceptually or metrically salient, but it should provide feature parity with aomenc.
+| `--enable-tf` | Eligible frames | Strength |
+| --- | --- | --- |
+| `0` | None | Off |
+| `1` (default) | Keyframes and base-layer frames, plus layer 1 when the preset and prediction structure allow | Manual |
+| `2` | Same as mode 1 | Adaptive per 64×64 block |
+| `3` | All temporal layers, including non-reference frames | Manual |
+
+Modes 1 and 3 use `--tf-strength` for inter frames and `--kf-tf-strength` for keyframes
+(both 0–4, default 1). Mode 2 ignores both. Use `--enable-kf-tf 0` to skip keyframes.
+
+Temporal filtering requires random access and skips overlays. Lossless encoding,
+fixed QP 0 without a QP file, and `--tune 6` disable it. Mode 3 increases encoding time.
 
 ### `--ac-bias [0.0-8.0]`
 `--ac-bias` is an energy-preserving psycho-visual metric that helps increase subjective quality of video. This metric is based on the difference of the "energy" (SATD - SAD) of the source and reconstituted encoded blocks, similar to x264 and x265's implementation. Alternatively, a more lightweight rate adjustment mechanism based on total block "energy" (sum of transformed AC block coefficients) used by the Fast-PD0 and Fast-PD1 code paths is provided.

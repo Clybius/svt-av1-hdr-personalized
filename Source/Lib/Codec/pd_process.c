@@ -387,8 +387,8 @@ EbErrorType release_prev_picture_from_reorder_queue(EncodeContext* enc_ctx) {
     // Get the previous entry from the Picture Decision Reordering Queue (Entry N-1)
     // P.S. The previous entry in display order is needed for Scene Change Detection
     previous_entry_index     = (enc_ctx->picture_decision_reorder_queue_head_index == 0)
-            ? enc_ctx->picture_decision_reorder_queue_size - 1
-            : enc_ctx->picture_decision_reorder_queue_head_index - 1;
+        ? enc_ctx->picture_decision_reorder_queue_size - 1
+        : enc_ctx->picture_decision_reorder_queue_head_index - 1;
     queue_previous_entry_ptr = enc_ctx->picture_decision_reorder_queue[previous_entry_index];
 
     // SB activity classification based on (0,0) SAD & picture activity derivation
@@ -418,7 +418,7 @@ static void early_hme_b64(uint8_t* sixteenth_b64_buffer, uint32_t sixteenth_b64_
     // intrinsic functions) is the same for search region width from 1 to 8
     sa_width           = (int16_t)((sa_width + 7) & ~0x07);
     int16_t pad_width  = (int16_t)(sixteenth_ref_pic_ptr->border) - 1;
-    int16_t pad_height = (int16_t)(sixteenth_ref_pic_ptr->border) - 1;
+    int16_t pad_height = pad_width;
 
     int16_t sa_origin_x = -(int16_t)(sa_width >> 1);
     int16_t sa_origin_y = -(int16_t)(sa_height >> 1);
@@ -540,7 +540,7 @@ void dg_detector_hme_level0(PictureParentControlSet* ppcs, uint32_t seg_idx) {
             ->sixteenth_downsampled_picture_ptr;
 
     int16_t sa_width  = ppcs->input_resolution <= INPUT_SIZE_360p_RANGE ? 16
-         : ppcs->input_resolution <= INPUT_SIZE_480p_RANGE              ? 64
+        : ppcs->input_resolution <= INPUT_SIZE_480p_RANGE               ? 64
                                                                         : 128;
     int16_t sa_height = ppcs->input_resolution <= INPUT_SIZE_360p_RANGE ? 16
         : ppcs->input_resolution <= INPUT_SIZE_480p_RANGE               ? 64
@@ -1012,9 +1012,9 @@ static void prune_sframe_refs(PictureDecisionContext* ctx, PictureParentControlS
         }
 #endif // DEBUG_SFRAME
         // check every reference frames, if it's in ref_list0 and direct to S-Frame, remove it from array
-        uint32_t sframe_poc = ctx->sframe_poc %
-            ((uint64_t)1 << (ppcs->scs->seq_header.order_hint_info.order_hint_bits));
-        uint8_t ref_idx = 0;
+        uint32_t sframe_poc = (uint32_t)(ctx->sframe_poc %
+                                         ((uint64_t)1 << (ppcs->scs->seq_header.order_hint_info.order_hint_bits)));
+        uint8_t  ref_idx    = 0;
         while (ref_idx < *tot_ref_frames) {
             MvReferenceFrame rf[2];
             av1_set_ref_frame(rf, ref_frame_arr[ref_idx]);
@@ -1215,66 +1215,30 @@ static void apply_ref_clear(PictureParentControlSet* pcs, PictureDecisionContext
     ctx->pic_id_per_dpb_slot[slot] = 0;
 }
 
-// STORE-safe DPB slot pool: complement of the slots that some active LD-CBR
-// pred-struct branch refreshes as the sole bit of refresh_frame_mask.
-// Locking one of those slots would collapse the branch's refresh mask to 0
-// in apply_ref_mgmt_events Phase 3 → crash in assign_and_release_pa_refs.
-// Mirror of av1_generate_rps_info LD-CBR branch (line 2024-2126); keep in
-// sync when refresh_frame_mask assignments there change. LTR is gated to
-// LD-CBR in enc_settings.c — LD-CRF's shifted lay1_offset would need its
-// own branch here. Slot 7's long-base period-128 refresh is silently
-// suppressed when STOREd by the same Phase 3 guard, so it stays safe.
-static uint8_t exclusive_write_slots_mask_ld_cbr(const SequenceControlSet* scs) {
-    uint8_t       mask      = 0;
-    const uint8_t hier      = scs->static_config.hierarchical_levels;
-    const uint8_t ld_reduce = scs->mrp_ctrls.ld_reduce_ref_buffs;
-
-    // TID-0: single-bit `1 << lay0_toggle` (toggle ∈ {0,1,2}) only at
-    // ld_reduce=0; backup bits (`| 0xf0` / `| 0xfc`) make it non-exclusive otherwise.
-    if (ld_reduce == 0) {
-        mask |= 0x07u;
-    }
-    // TID-1: always single-bit; slot depends on ld_reduce.
-    if (hier >= 1) {
-        switch (ld_reduce) {
-        case 0:
-            mask |= (uint8_t)((1u << LAY1_OFF) | (1u << (LAY1_OFF + 1)));
-            break;
-        case 1:
-            mask |= (uint8_t)(1u << LAY1_OFF);
-            break;
-        case 2:
-            mask |= (uint8_t)(1u << 1);
-            break;
-        default:
-            assert(0 && "unhandled ld_reduce_ref_buffs");
-            break;
-        }
-    }
-    // TID-2: ld_reduce > 0 force-zeros TID-2 refresh, so only exclusive at ld_reduce=0.
-    if (hier >= 2 && ld_reduce == 0) {
-        mask |= (uint8_t)(1u << LAY2_OFF);
-    }
-    return mask;
-}
-
+// STORE-safe DPB slot pool for application-managed LTR: the encoder's regular
+// references own the bottom 4 slots, LTR anchors the top 4.
+//
+// The split holds because LTR requires ld_reduce_ref_buffs >= 1 (rejected at
+// init in svt_av1_enc_set_parameter otherwise), which means:
+//   - ref counts <= 2, so prune_refs collapses LAST3 onto LAST and the
+//     long-base slot 7 is never read;
+//   - every nonzero TID-0/TID-1 refresh carries its 0xfc/0xf0 backup bits, so
+//     masking the top 4 out can never collapse refresh_frame_mask to 0 in
+//     Phase 3 (a non-reference TID-1 frame refreshes nothing at all, which
+//     Phase 3 leaves alone);
+//   - TID-2 refresh is force-zeroed for any ld_reduce > 0, so LAY2_OFF (slot 5)
+//     is not written either.
+// An anchor in slot 7 suppresses the period-128 long-base refresh via the same
+// Phase-3 guard, which is harmless since nothing reads that slot here.
 uint8_t svt_aom_ref_mgmt_storeable_slots_mask(const SequenceControlSet* scs) {
-    // Flat IPP (hier=0): regular refs only ever occupy slots [0..flat_max_refs-1]
-    // (flat_max_refs <= 4) and lay0_toggle rotates through them, while slots 4-7
-    // are the per-frame `| 0xf0` refresh/clear backup and are never read as refs.
-    // Returning 0xFF is crash-safe (the 0xf0 backup keeps the Phase-3 refresh
-    // guard from collapsing refresh_frame_mask to 0), but STOREing into a bottom
-    // slot would let the Phase-3 guard freeze a slot the toggle still rotates
-    // through, silently dropping a live ref out of the window. Restrict STORE to
-    // the top 4 so it never interferes with the regular sliding-window refs.
-    if (scs->static_config.rtc && scs->static_config.hierarchical_levels == 0) {
-        return 0xF0u;
+    assert(scs->static_config.hierarchical_levels <= 2 && "LD-CBR RPS supports hierarchical_levels <= 2");
+    // An empty pool makes every STORE no-op, so LTR degrades to unavailable
+    // rather than pinning a slot the encoder is still predicting from.
+    if (scs->mrp_ctrls.ld_reduce_ref_buffs < 1) {
+        assert(0 && "LTR slot pool assumes ref counts <= 2; gated in svt_av1_enc_set_parameter");
+        return 0u;
     }
-    if (scs->static_config.pred_structure == LOW_DELAY && scs->static_config.hierarchical_levels >= 1) {
-        return (uint8_t)(~exclusive_write_slots_mask_ld_cbr(scs) & 0xFFu);
-    }
-    // RA / other paths: not LTR-eligible (rejected in enc_settings.c).
-    return 0xFFu;
+    return 0xF0u;
 }
 
 // STORE: place the current frame into the lowest free STORE-safe DPB slot
@@ -1343,6 +1307,31 @@ static bool apply_ref_use(PictureParentControlSet* pcs, PictureDecisionContext* 
                   (unsigned)pid,
                   (unsigned long)pcs->picture_number);
         return false;
+    }
+    // Reject a USE whose anchor the decoder can no longer reference, so the
+    // caller falls back to ordinary refs rather than emit a frame the decoder
+    // will drop. Once an anchor is older than 2^delta_frame_id_length the
+    // decoder has cleared its slot's RefValid (mark_ref_frames) and
+    // only a refresh restores it, which a held anchor never gets.
+    //
+    // Measured on picture_number, which does not wrap. Frame ids do, so an id
+    // difference would read a long-held anchor as recent again once past a full
+    // id period. Bounding the age also bounds what the header writer emits:
+    // ids step by one over the full span, so the delta it computes equals this
+    // age exactly.
+    if (pcs->scs->seq_header.frame_id_numbers_present_flag) {
+        const uint64_t age     = pcs->picture_number - ctx->dpb[slot].picture_number;
+        const uint64_t max_age = 1ull << pcs->scs->seq_header.delta_frame_id_length;
+        if (svt_aom_frame_id_age_unusable(age, pcs->scs->seq_header.delta_frame_id_length)) {
+            SVT_WARN(
+                "Ref-frame mgmt: USE pic_id=%u anchor unreferenceable "
+                "(age=%lu max=%lu); rejecting -> fallback (poc=%lu)\n",
+                (unsigned)pid,
+                (unsigned long)age,
+                (unsigned long)max_age,
+                (unsigned long)pcs->picture_number);
+            return false;
+        }
     }
     Av1RpsNode*    rps = &pcs->av1_ref_signal;
     const uint64_t poc = ctx->dpb[slot].picture_number;
@@ -2000,8 +1989,8 @@ static void av1_generate_rps_info(PictureParentControlSet* pcs, EncodeContext* e
 
         const uint8_t lay1_offset = scs->mrp_ctrls.ld_reduce_ref_buffs == 0 ? LAY1_OFF : 1;
         const uint8_t lay1_2_idx  = scs->mrp_ctrls.ld_reduce_ref_buffs == 2
-             ? 1
-             : lay1_offset + lay1_toggle; // the newest L1/2 picture in the DPB
+            ? 1
+            : lay1_offset + lay1_toggle; // the newest L1/2 picture in the DPB
         const uint8_t lay1_1_idx  = CIRC_DEC(
             lay1_2_idx, lay1_offset, lay1_offset + 2); // the middle L1/2 picture in the DPB
         const uint8_t lay1_0_idx = CIRC_DEC(
@@ -2077,8 +2066,8 @@ static void av1_generate_rps_info(PictureParentControlSet* pcs, EncodeContext* e
         const uint8_t base0_idx = CIRC_DEC(base1_idx, 0, 2); //the oldest L0 picture in the DPB
 
         const uint8_t  lay1_1_idx    = scs->mrp_ctrls.ld_reduce_ref_buffs == 2 ? !lay0_toggle
-                : scs->mrp_ctrls.ld_reduce_ref_buffs == 1                      ? LAY1_OFF
-                                                          : LAY1_OFF + lay1_toggle; //the newest L1 picture in the DPB
+            : scs->mrp_ctrls.ld_reduce_ref_buffs == 1                          ? LAY1_OFF
+                                                      : LAY1_OFF + lay1_toggle; //the newest L1 picture in the DPB
         const uint8_t  lay1_0_idx    = CIRC_DEC(lay1_1_idx, LAY1_OFF, LAY1_OFF + 1); //the oldest L1 picture in the DPB
         const uint8_t  lay2_idx      = LAY2_OFF; //the newest L2 picture in the DPB
         const uint8_t  long_base_idx = 7;
@@ -3756,6 +3745,96 @@ static int ref_pics_modulation(PictureParentControlSet* pcs, int32_t noise_level
 #endif // CONFIG_ENABLE_TEMPORAL_FILTERING
 
 #if CONFIG_ENABLE_TEMPORAL_FILTERING
+static int tf_frame_change(const EbPictureBufferDesc* a, const EbPictureBufferDesc* b) {
+    const int sx = (a->width + 31) / 32, sy = (a->height + 31) / 32;
+    int16_t   delta[32 * 32];
+    int       count = 0, sum = 0;
+    for (int y = sy / 2; y < a->height; y += sy) {
+        for (int x = sx / 2; x < a->width; x += sx) {
+            const int d    = a->y_buffer[y * a->y_stride + x] - b->y_buffer[y * b->y_stride + x];
+            delta[count++] = d;
+            sum += d;
+        }
+    }
+    if (!count) {
+        return 0;
+    }
+    // A flash can shift the mean while leaving the scene intact.
+    const int mean = (sum + (sum < 0 ? -count : count) / 2) / count;
+    int       sad = 0, active = 0;
+    for (int i = 0; i < count; ++i) {
+        const int d = abs(delta[i] - mean);
+        sad += d;
+        active += d > 12;
+    }
+    // Local motion contributes to the background level, but is weak evidence of a cut.
+    const int score = (sad * 16) / count;
+    return 10 * active < count ? AOMMIN(score, 5 * 16) : score;
+}
+
+static void tf_trim_window(PictureParentControlSet* pcs) {
+    PictureParentControlSet**  list   = pcs->temp_filt_pcs_list;
+    const int                  center = pcs->past_altref_nframes, last = center + pcs->future_altref_nframes;
+    const EbPictureBufferDesc* frames[ALTREF_MAX_NFRAMES];
+    int                        change[ALTREF_MAX_NFRAMES + 1] = {0};
+    if (!last) {
+        return;
+    }
+    for (int i = 0; i <= last; ++i) {
+        frames[i] = ((EbPaReferenceObject*)list[i]->pa_ref_pic_wrapper->object_ptr)->sixteenth_downsampled_picture_ptr;
+        if (!frames[i] || frames[i]->width != frames[0]->width || frames[i]->height != frames[0]->height) {
+            return;
+        }
+        if (i) {
+            change[i] = tf_frame_change(frames[i - 1], frames[i]);
+        }
+    }
+
+    int first = 0, end = last;
+    for (int i = 1; i <= last && end == last; ++i) {
+        int low = change[i], high = change[i];
+        // Adjacent cuts can mask each other. Compare the run against motion on both sides.
+        for (int j = i; j <= last && j < i + 4; ++j) {
+            low  = AOMMIN(low, change[j]);
+            high = AOMMAX(high, change[j]);
+            if (low <= 4 * 16 || 5 * low < 2 * high) {
+                break;
+            }
+            const int motion = AOMMAX(change[i - 1], change[j + 1]);
+            // A brief insert can have a much weaker return cut than its opening cut.
+            const bool returning = first && i - first <= 3 && 5 * low >= 2 * change[first];
+            if (2 * low <= 3 * motion || (!returning && high <= 2 * motion)) {
+                continue;
+            }
+            if (i == j) {
+                if (!returning && high < 7 * 16) {
+                    continue;
+                }
+            } else if (low < 7 * 16 || (!returning && (i == 1 || j == last))) {
+                // Without both neighbors a fast pan can mimic a montage. Weak changes need a clear return.
+                const int limit = low < 7 * 16 ? high / 2 : high + (high - low) / 4;
+                if (high <= 5 * 16 || tf_frame_change(frames[i - 1], frames[j]) > limit) {
+                    continue;
+                }
+            }
+            if (i <= center) {
+                first = AOMMIN(center, j);
+            }
+            if (j > center) {
+                end = AOMMAX(center, i - 1);
+            }
+            i = j;
+            break;
+        }
+    }
+    if (first || end != last) {
+        memmove(list, list + first, (end - first + 1) * sizeof(*list));
+        list[end - first + 1]      = NULL;
+        pcs->past_altref_nframes   = center - first;
+        pcs->future_altref_nframes = end - center;
+    }
+}
+
 static EbErrorType derive_tf_window_params(SequenceControlSet* scs, EncodeContext* enc_ctx,
                                            PictureParentControlSet* pcs, PictureDecisionContext* pd_ctx) {
     PictureParentControlSet* centre_pcs          = pcs;
@@ -3811,16 +3890,16 @@ static EbErrorType derive_tf_window_params(SequenceControlSet* scs, EncodeContex
         }
         if (pcs->tf_ctrls.chroma_lvl) {
             noise_level_fp16 = svt_estimate_noise_highbd_fp16(altref_buffer_highbd_start[PLANE_U], // U only
-                                                              (central_picture_ptr->width >> 1),
-                                                              (central_picture_ptr->height >> 1),
+                                                              (central_picture_ptr->width >> ss_x),
+                                                              (central_picture_ptr->height >> ss_y),
                                                               central_picture_ptr->u_stride,
                                                               encoder_bit_depth);
             noise_levels_log1p_fp16[PLANE_U] = svt_aom_noise_log1p_fp16(noise_level_fp16);
 
             noise_level_fp16 = svt_estimate_noise_highbd_fp16(altref_buffer_highbd_start[PLANE_V], // V only
-                                                              (central_picture_ptr->width >> 1),
-                                                              (central_picture_ptr->height >> 1),
-                                                              central_picture_ptr->u_stride,
+                                                              (central_picture_ptr->width >> ss_x),
+                                                              (central_picture_ptr->height >> ss_y),
+                                                              central_picture_ptr->v_stride,
                                                               encoder_bit_depth);
             noise_levels_log1p_fp16[PLANE_V] = svt_aom_noise_log1p_fp16(noise_level_fp16);
         }
@@ -3833,22 +3912,22 @@ static EbErrorType derive_tf_window_params(SequenceControlSet* scs, EncodeContex
 
         if (do_noise_est) {
             noise_level_fp16                 = svt_estimate_noise_fp16(y_buffer, // Y
-                                                       central_picture_ptr->width,
-                                                       central_picture_ptr->height,
-                                                       central_picture_ptr->y_stride);
+                                                                       central_picture_ptr->width,
+                                                                       central_picture_ptr->height,
+                                                                       central_picture_ptr->y_stride);
             noise_levels_log1p_fp16[PLANE_Y] = svt_aom_noise_log1p_fp16(noise_level_fp16);
         }
         if (pcs->tf_ctrls.chroma_lvl) {
             noise_level_fp16                 = svt_estimate_noise_fp16(buffer_u, // U
-                                                       (central_picture_ptr->width >> ss_x),
-                                                       (central_picture_ptr->height >> ss_y),
-                                                       central_picture_ptr->u_stride);
+                                                                       (central_picture_ptr->width >> ss_x),
+                                                                       (central_picture_ptr->height >> ss_y),
+                                                                       central_picture_ptr->u_stride);
             noise_levels_log1p_fp16[PLANE_U] = svt_aom_noise_log1p_fp16(noise_level_fp16);
 
             noise_level_fp16                 = svt_estimate_noise_fp16(buffer_v, // V
-                                                       (central_picture_ptr->width >> ss_x),
-                                                       (central_picture_ptr->height >> ss_y),
-                                                       central_picture_ptr->v_stride);
+                                                                       (central_picture_ptr->width >> ss_x),
+                                                                       (central_picture_ptr->height >> ss_y),
+                                                                       central_picture_ptr->v_stride);
             noise_levels_log1p_fp16[PLANE_V] = svt_aom_noise_log1p_fp16(noise_level_fp16);
         }
     }
@@ -3861,16 +3940,12 @@ static EbErrorType derive_tf_window_params(SequenceControlSet* scs, EncodeContex
     pcs->is_noise_level = (pd_ctx->last_i_noise_levels_log1p_fp16[0] >= VQ_NOISE_LVL_TH);
     // Adjust the number of filtering frames
     int offset = pcs->tf_ctrls.modulate_pics ? ref_pics_modulation(pcs, noise_levels_log1p_fp16[0]) : 0;
+    memset(pcs->temp_filt_pcs_list, 0, sizeof(pcs->temp_filt_pcs_list));
     if (scs->static_config.pred_structure != RANDOM_ACCESS) {
         int num_past_pics   = pcs->tf_ctrls.num_past_pics + (pcs->tf_ctrls.modulate_pics ? offset : 0);
         num_past_pics       = MIN(pcs->tf_ctrls.max_num_past_pics, num_past_pics);
         int num_future_pics = pcs->tf_ctrls.num_future_pics + (pcs->tf_ctrls.modulate_pics ? offset : 0);
         num_future_pics     = MIN(pcs->tf_ctrls.max_num_future_pics, num_future_pics);
-        //initilize list
-        for (int pic_itr = 0; pic_itr < ALTREF_MAX_NFRAMES; pic_itr++) {
-            pcs->temp_filt_pcs_list[pic_itr] = NULL;
-        }
-
         //get previous
         for (int pic_itr = 0; pic_itr < num_past_pics; pic_itr++) {
             int32_t idx = search_this_pic(
@@ -3883,7 +3958,6 @@ static EbErrorType derive_tf_window_params(SequenceControlSet* scs, EncodeContex
         //get central
         pcs->temp_filt_pcs_list[num_past_pics] = pcs;
 
-        int actual_past_pics   = num_past_pics;
         int actual_future_pics = 0;
         int pic_i;
         //search reord-queue to get the future pictures
@@ -3921,24 +3995,10 @@ static EbErrorType derive_tf_window_params(SequenceControlSet* scs, EncodeContex
                 }
             }
         }
-        pcs->past_altref_nframes   = actual_past_pics;
+        pcs->past_altref_nframes   = num_past_pics;
         pcs->future_altref_nframes = actual_future_pics;
-
-        // adjust the temporal filtering pcs buffer to remove unused past pictures
-        if (actual_past_pics != num_past_pics) {
-            pic_i = 0;
-            while (pcs->temp_filt_pcs_list[pic_i] != NULL) {
-                pcs->temp_filt_pcs_list[pic_i] = pcs->temp_filt_pcs_list[pic_i + num_past_pics - actual_past_pics];
-                pic_i++;
-            }
-        }
     } else {
         if (svt_aom_is_delayed_intra(pcs)) {
-            //initilize list
-            for (int pic_itr = 0; pic_itr < ALTREF_MAX_NFRAMES; pic_itr++) {
-                pcs->temp_filt_pcs_list[pic_itr] = NULL;
-            }
-
             pcs->temp_filt_pcs_list[0] = pcs;
             uint32_t num_future_pics   = pcs->tf_ctrls.num_future_pics + (pcs->tf_ctrls.modulate_pics ? offset : 0);
             num_future_pics            = MIN(pcs->tf_ctrls.max_num_future_pics, num_future_pics);
@@ -3963,11 +4023,7 @@ static EbErrorType derive_tf_window_params(SequenceControlSet* scs, EncodeContex
                         pd_ctx->mg_pictures_array[idx_1]->frame_height != pcs->frame_height) {
                         break;
                     }
-                    pcs->temp_filt_pcs_list[pic_i + 1]                        = pd_ctx->mg_pictures_array[idx_1];
-                    uint8_t active_region_cnt                                 = 0;
-                    pd_ctx->mg_pictures_array[idx_1]->tf_ahd_error_to_central = calc_ahd(
-                        scs, pcs, pd_ctx->mg_pictures_array[idx_1], &active_region_cnt);
-                    pd_ctx->mg_pictures_array[idx_1]->tf_active_region_present = active_region_cnt > 0;
+                    pcs->temp_filt_pcs_list[pic_i + 1] = pd_ctx->mg_pictures_array[idx_1];
                 } else {
                     break;
                 }
@@ -3977,16 +4033,11 @@ static EbErrorType derive_tf_window_params(SequenceControlSet* scs, EncodeContex
             pcs->future_altref_nframes = pic_i;
         } else {
             if (pcs->idr_flag) {
-                //initilize list
-                for (int pic_itr = 0; pic_itr < ALTREF_MAX_NFRAMES; pic_itr++) {
-                    pcs->temp_filt_pcs_list[pic_itr] = NULL;
-                }
-
                 pcs->temp_filt_pcs_list[0] = pcs;
                 uint32_t num_future_pics   = pcs->tf_ctrls.num_future_pics + (pcs->tf_ctrls.modulate_pics ? offset : 0);
                 num_future_pics            = MIN(pcs->tf_ctrls.max_num_future_pics, num_future_pics);
                 num_future_pics            = MIN((uint8_t)num_future_pics,
-                                      svt_aom_tf_max_ref_per_struct(pcs->hierarchical_levels, 0, 1));
+                                                 svt_aom_tf_max_ref_per_struct(pcs->hierarchical_levels, 0, 1));
                 uint32_t num_past_pics     = 0;
                 uint32_t pic_i;
                 //search reord-queue to get the future pictures
@@ -4002,9 +4053,6 @@ static EbErrorType derive_tf_window_params(SequenceControlSet* scs, EncodeContex
                             break;
                         }
                         pcs->temp_filt_pcs_list[pic_i + num_past_pics + 1] = pcs_itr;
-                        uint8_t active_region_cnt                          = 0;
-                        pcs_itr->tf_ahd_error_to_central  = calc_ahd(scs, pcs, pcs_itr, &active_region_cnt);
-                        pcs_itr->tf_active_region_present = active_region_cnt > 0;
                     } else {
                         break;
                     }
@@ -4026,10 +4074,6 @@ static EbErrorType derive_tf_window_params(SequenceControlSet* scs, EncodeContex
                     num_future_pics,
                     svt_aom_tf_max_ref_per_struct(pcs->hierarchical_levels, pcs->temporal_layer_index ? 2 : 1, 1));
 
-                // Initialize list
-                for (int pic_itr = 0; pic_itr < ALTREF_MAX_NFRAMES; pic_itr++) {
-                    pcs->temp_filt_pcs_list[pic_itr] = NULL;
-                }
                 // limit the number of pictures to make sure there are enough pictures in the buffer. i.e. Intra CRA case
                 // limit the number of pictures to make sure there are enough pictures in the buffer. i.e. Intra CRA case
                 num_past_pics = MIN(
@@ -4045,14 +4089,9 @@ static EbErrorType derive_tf_window_params(SequenceControlSet* scs, EncodeContex
                             pd_ctx->mg_pictures_array[idx]->frame_height != pcs->frame_height) {
                             break;
                         }
-                        pcs->temp_filt_pcs_list[pic_itr]                        = pd_ctx->mg_pictures_array[idx];
-                        uint8_t active_region_cnt                               = 0;
-                        pd_ctx->mg_pictures_array[idx]->tf_ahd_error_to_central = calc_ahd(
-                            scs, pcs, pd_ctx->mg_pictures_array[idx], &active_region_cnt);
-                        pd_ctx->mg_pictures_array[idx]->tf_active_region_present = active_region_cnt > 0;
+                        pcs->temp_filt_pcs_list[pic_itr] = pd_ctx->mg_pictures_array[idx];
                     }
                 }
-                int actual_past_pics   = num_past_pics;
                 int actual_future_pics = 0;
                 int pic_i;
                 //search reord-queue to get the future pictures
@@ -4068,9 +4107,6 @@ static EbErrorType derive_tf_window_params(SequenceControlSet* scs, EncodeContex
                             break;
                         }
                         pcs->temp_filt_pcs_list[pic_i + num_past_pics + 1] = pcs_itr;
-                        uint8_t active_region_cnt                          = 0;
-                        pcs_itr->tf_ahd_error_to_central  = calc_ahd(scs, pcs, pcs_itr, &active_region_cnt);
-                        pcs_itr->tf_active_region_present = active_region_cnt > 0;
                         actual_future_pics++;
                     } else {
                         break;
@@ -4088,29 +4124,32 @@ static EbErrorType derive_tf_window_params(SequenceControlSet* scs, EncodeContex
                                 pcs_itr->frame_width == pcs->frame_width &&
                                 pcs_itr->frame_height == pcs->frame_height) {
                                 pcs->temp_filt_pcs_list[pic_i_future + num_past_pics + 1] = pcs_itr;
-                                uint8_t active_region_cnt                                 = 0;
-                                pcs_itr->tf_ahd_error_to_central  = calc_ahd(scs, pcs, pcs_itr, &active_region_cnt);
-                                pcs_itr->tf_active_region_present = active_region_cnt > 0;
                                 actual_future_pics++;
                                 break; //exist the pre-ass loop, go search the next
                             }
                         }
                     }
                 }
-                pcs->past_altref_nframes   = actual_past_pics;
+                pcs->past_altref_nframes   = num_past_pics;
                 pcs->future_altref_nframes = actual_future_pics;
-
-                // adjust the temporal filtering pcs buffer to remove unused past pictures
-                if (actual_past_pics != num_past_pics) {
-                    pic_i = 0;
-                    while (pcs->temp_filt_pcs_list[pic_i] != NULL) {
-                        pcs->temp_filt_pcs_list[pic_i] =
-                            pcs->temp_filt_pcs_list[pic_i + num_past_pics - actual_past_pics];
-                        pic_i++;
-                    }
-                }
             }
         }
+
+        // A one-picture tail has neither a past picture in its mini-GOP nor a future picture in the queue.
+        if (scs->static_config.enable_tf == 3 && pcs->end_of_sequence_flag && !pcs->idr_flag &&
+            !pcs->past_altref_nframes && !pcs->future_altref_nframes) {
+            PictureParentControlSet* prev = pd_ctx->tf_pic_arr_cnt ? pd_ctx->tf_pic_array[0]
+                                                                   : pd_ctx->prev_delayed_intra;
+            if (prev && prev->picture_number + 1 == pcs->picture_number && prev->frame_width == pcs->frame_width &&
+                prev->frame_height == pcs->frame_height) {
+                pcs->temp_filt_pcs_list[0] = prev;
+                pcs->temp_filt_pcs_list[1] = pcs;
+                pcs->past_altref_nframes   = 1;
+            }
+        }
+
+        // References across an edit would also skew the rejection thresholds for the retained shot.
+        tf_trim_window(pcs);
 
         // Calc the avg_ahd_error
         centre_pcs->tf_avg_ahd_error = 0;
@@ -4120,8 +4159,12 @@ static EbErrorType derive_tf_window_params(SequenceControlSet* scs, EncodeContex
 
             for (int i = 0; i < (centre_pcs->past_altref_nframes + centre_pcs->future_altref_nframes + 1); i++) {
                 if (i != centre_pcs->past_altref_nframes) {
-                    tot_luma += pcs->temp_filt_pcs_list[i]->avg_luma;
-                    tot_err += pcs->temp_filt_pcs_list[i]->tf_ahd_error_to_central;
+                    PictureParentControlSet* ref    = pcs->temp_filt_pcs_list[i];
+                    uint8_t                  active = 0;
+                    ref->tf_ahd_error_to_central    = calc_ahd(scs, pcs, ref, &active);
+                    ref->tf_active_region_present   = active > 0;
+                    tot_luma += ref->avg_luma;
+                    tot_err += ref->tf_ahd_error_to_central;
                 }
             }
             centre_pcs->tf_avg_luma = tot_luma / (centre_pcs->past_altref_nframes + centre_pcs->future_altref_nframes);
@@ -4132,22 +4175,22 @@ static EbErrorType derive_tf_window_params(SequenceControlSet* scs, EncodeContex
     return EB_ErrorNone;
 }
 
-/*
-store this input  picture to be used for TF-ing of upcoming base
-increment live count of the required ressources to be used by TF of upcoming base.
-will be released once TF is done
-*/
-static void low_delay_store_tf_pictures(SequenceControlSet* scs, PictureParentControlSet* pcs,
-                                        PictureDecisionContext* ctx) {
-    const uint32_t mg_size  = 1 << (IS_SFRAME_FLEXIBLE_INSERT(scs->static_config.sframe_mode)
-                                        ? (uint32_t)ctx->sframe_hier_lvls
-                                        : scs->static_config.hierarchical_levels);
-    const uint32_t tot_past = scs->tf_params_per_type[1].max_num_past_pics;
-    if (pcs->temporal_layer_index != 0 && pcs->pic_idx_in_mg + 1 + tot_past >= mg_size) {
-        //store this picture to be used for TF-ing upcoming base
+static void store_tf_picture(SequenceControlSet* scs, PictureParentControlSet* pcs, PictureDecisionContext* ctx) {
+    const EbSvtAv1EncConfiguration* cfg   = &scs->static_config;
+    bool                            store = false;
+    if (cfg->pred_structure == RANDOM_ACCESS) {
+        // The previous mini-GOP can leave picture decision before the last frame starts filtering.
+        store = cfg->enable_tf == 3 && pcs->tf_ctrls.enabled && pcs->future_altref_nframes == 1 &&
+            pcs->temp_filt_pcs_list[pcs->past_altref_nframes + 1]->end_of_sequence_flag &&
+            cfg->superres_mode == SUPERRES_NONE && cfg->resize_mode == RESIZE_NONE;
+    } else if (scs->tf_params_per_type[1].enabled) {
+        const uint32_t levels = IS_SFRAME_FLEXIBLE_INSERT(cfg->sframe_mode) ? (uint32_t)ctx->sframe_hier_lvls
+                                                                            : cfg->hierarchical_levels;
+        const uint32_t past   = scs->tf_params_per_type[1].max_num_past_pics;
+        store                 = pcs->pic_idx_in_mg + 1 + past >= (1u << levels);
+    }
+    if (store) {
         ctx->tf_pic_array[ctx->tf_pic_arr_cnt++] = pcs;
-
-        //increment live count of these ressources to be used by TF of upcoming base. will be released once TF is done.
         svt_object_inc_live_count(pcs->p_pcs_wrapper_ptr, 1);
         svt_object_inc_live_count(pcs->input_pic_wrapper, 1);
         svt_object_inc_live_count(pcs->pa_ref_pic_wrapper, 1);
@@ -4158,10 +4201,7 @@ static void low_delay_store_tf_pictures(SequenceControlSet* scs, PictureParentCo
     }
 }
 
-/*
- TF is done, release ressources and reset the tf picture buffer.
-*/
-static void low_delay_release_tf_pictures(PictureDecisionContext* ctx) {
+static void release_tf_pictures(PictureDecisionContext* ctx) {
     for (uint32_t pic_it = 0; pic_it < ctx->tf_pic_arr_cnt; pic_it++) {
         PictureParentControlSet* past_pcs = ctx->tf_pic_array[pic_it];
 
@@ -4190,9 +4230,12 @@ static void mctf_frame_st(SequenceControlSet* scs, PictureParentControlSet* pcs)
     MotionEstimationContext_t* me_ctx_ptr = (MotionEstimationContext_t*)scs->enc_ctx->st_me_context;
     me_ctx_ptr->me_ctx->me_type           = ME_MCTF;
     svt_aom_sig_deriv_me_tf(pcs, me_ctx_ptr->me_ctx);
+#if CONFIG_ENABLE_GLOBAL_MOTION
+    // Same guard as the threaded TASK_TFME path (me_process.c): gm_ctrls are forced off without GM.
     if (pcs->gm_ctrls.pp_enabled && pcs->gm_pp_enabled) {
         svt_aom_gm_pre_processor(pcs, pcs->temp_filt_pcs_list);
     }
+#endif // CONFIG_ENABLE_GLOBAL_MOTION
     for (int16_t seg_idx = 0; seg_idx < pcs->tf_segments_total_count; ++seg_idx) {
         svt_av1_init_temporal_filtering(pcs->temp_filt_pcs_list, pcs, me_ctx_ptr, seg_idx);
     }
@@ -4207,9 +4250,6 @@ static void mctf_frame_st(SequenceControlSet* scs, PictureParentControlSet* pcs)
 */
 static void mctf_frame(SequenceControlSet* scs, PictureParentControlSet* pcs, PictureDecisionContext* pd_ctx) {
 #if CONFIG_ENABLE_TEMPORAL_FILTERING
-    if (scs->static_config.pred_structure != RANDOM_ACCESS && scs->tf_params_per_type[1].enabled) {
-        low_delay_store_tf_pictures(scs, pcs, pd_ctx);
-    }
     if (pcs->tf_ctrls.enabled) {
         derive_tf_window_params(scs, scs->enc_ctx, pcs, pd_ctx);
         pcs->temp_filt_prep_done = 0;
@@ -4262,9 +4302,11 @@ static void mctf_frame(SequenceControlSet* scs, PictureParentControlSet* pcs, Pi
     pcs->is_noise_level = (pd_ctx->last_i_noise_levels_log1p_fp16[0] >= VQ_NOISE_LVL_TH);
 
 #if CONFIG_ENABLE_TEMPORAL_FILTERING
-    if (scs->static_config.pred_structure != RANDOM_ACCESS && scs->tf_params_per_type[1].enabled &&
-        pcs->temporal_layer_index == 0) {
-        low_delay_release_tf_pictures(pd_ctx);
+    const bool random_access = scs->static_config.pred_structure == RANDOM_ACCESS;
+    if (random_access ? pcs->end_of_sequence_flag : pcs->temporal_layer_index == 0) {
+        release_tf_pictures(pd_ctx);
+    } else {
+        store_tf_picture(scs, pcs, pd_ctx);
     }
 #endif
 }
@@ -4309,12 +4351,12 @@ static void send_picture_out(SequenceControlSet* scs, PictureParentControlSet* p
             }
         } else {
             if (pcs->temporal_layer_index == 0 && pcs->ref_list0_count_try >= 3) {
-                EbPictureBufferDesc* ref_last_ds = ((EbPaReferenceObject*)pcs->ref_pa_pic_ptr_array[0][0]->object_ptr)
-                                                       ->sixteenth_downsampled_picture_ptr;
+                EbPictureBufferDesc* ref_last_ds  = ((EbPaReferenceObject*)pcs->ref_pa_pic_ptr_array[0][0]->object_ptr)
+                                                        ->sixteenth_downsampled_picture_ptr;
                 EbPictureBufferDesc* ref_last3_ds = ((EbPaReferenceObject*)pcs->ref_pa_pic_ptr_array[0][2]->object_ptr)
                                                         ->sixteenth_downsampled_picture_ptr;
-                uint64_t last_dist  = mrp_detector_hme_level0(pcs, ref_last_ds);
-                uint64_t last3_dist = mrp_detector_hme_level0(pcs, ref_last3_ds);
+                uint64_t             last_dist    = mrp_detector_hme_level0(pcs, ref_last_ds);
+                uint64_t             last3_dist   = mrp_detector_hme_level0(pcs, ref_last3_ds);
                 // Prune LAST3 when it is >= early_hme_l0_prune_th% worse than LAST.
                 if (last3_dist * 100 >= last_dist * mrp_ctrl->early_hme_l0_prune_th) {
                     pcs->ref_list0_count_try = MIN(pcs->ref_list0_count_try, 2);
@@ -4337,6 +4379,8 @@ static void send_picture_out(SequenceControlSet* scs, PictureParentControlSet* p
         svt_get_empty_object(ctx->me_fifo_ptr, &me_wrapper);
         pcs->me_data_wrapper = me_wrapper;
         pcs->pa_me_data      = (MotionEstimationData*)me_wrapper->object_ptr;
+        // the object is recycled, scrub it before configuring it for this picture
+        me_reset_carryover(pcs->pa_me_data);
         me_update_param(pcs->pa_me_data, scs);
     }
 
@@ -4506,15 +4550,15 @@ static void copy_tf_params(SequenceControlSet* scs, PictureParentControlSet* pcs
 
         return;
     }
-    // Don't perform TF for overlay pics or pics in the highest layer (relevant for 2L)
+    const bool all_layers = scs->static_config.enable_tf == 3;
     if ((pcs->frm_hdr.frame_type == KEY_FRAME && !scs->static_config.enable_tf_key) || pcs->is_overlay ||
-        pcs->temporal_layer_index == pcs->hierarchical_levels) {
+        (!all_layers && pcs->temporal_layer_index == pcs->hierarchical_levels)) {
         pcs->tf_ctrls.enabled = 0;
     } else if (svt_aom_is_delayed_intra(pcs)) {
         pcs->tf_ctrls = scs->tf_params_per_type[0];
     } else if (pcs->temporal_layer_index == 0) { // BASE
         pcs->tf_ctrls = scs->tf_params_per_type[1];
-    } else if (pcs->temporal_layer_index == 1) { // L1
+    } else if (pcs->temporal_layer_index == 1 || all_layers) {
         pcs->tf_ctrls = scs->tf_params_per_type[2];
     } else {
         pcs->tf_ctrls.enabled = 0;
@@ -4553,8 +4597,8 @@ static void update_sframe_ref_order_hint(PictureParentControlSet* ppcs, PictureD
         memcpy(ppcs->dpb_order_hint, pd_ctx->ref_order_hint, sizeof(ppcs->dpb_order_hint));
     }
     if (ppcs->av1_ref_signal.refresh_frame_mask != 0) {
-        const uint32_t cur_order_hint = ppcs->picture_number %
-            ((uint64_t)1 << (ppcs->scs->seq_header.order_hint_info.order_hint_bits));
+        const uint32_t cur_order_hint =
+            (uint32_t)(ppcs->picture_number % ((uint64_t)1 << (ppcs->scs->seq_header.order_hint_info.order_hint_bits)));
         for (int32_t i = 0; i < REF_FRAMES; i++) {
             if ((ppcs->av1_ref_signal.refresh_frame_mask >> i) & 1) {
                 pd_ctx->ref_order_hint[i] = cur_order_hint;
@@ -4789,10 +4833,14 @@ static void set_mini_gop_structure(SequenceControlSet* scs, EncodeContext* enc_c
     get_pred_struct_for_all_frames(ctx, enc_ctx);
 }
 
-// Set whether the picture is to be considered as SC; for single-threaded mode we perform SC detection here
+// Detect AA-aware SC on I-frames; other frames inherit the last I-frame's classes.
 static void perform_sc_detection(SequenceControlSet* scs, PictureParentControlSet* pcs, PictureDecisionContext* ctx) {
     if (pcs->slice_type == I_SLICE) {
-        // If running multi-threaded mode, perform SC detection in svt_aom_picture_analysis_kernel, else in svt_aom_picture_decision_kernel
+        if (scs->static_config.level_of_parallelism != 1 && scs->static_config.screen_content_mode == 3 &&
+            !pcs->sc_aa_detected) {
+            svt_aom_is_screen_content_antialiasing_aware(pcs);
+        }
+        // Other detection modes remain in Picture Analysis for multi-threaded mode.
         if (scs->static_config.level_of_parallelism == 1) {
             switch (scs->static_config.screen_content_mode) {
             case 0:
@@ -4935,7 +4983,7 @@ static void init_pic_settings(SequenceControlSet* scs, PictureParentControlSet* 
     FrameHeader* frm_hdr        = &pcs->frm_hdr;
     pcs->allow_comp_inter_inter = pcs->slice_type != I_SLICE;
     frm_hdr->reference_mode     = pcs->slice_type == I_SLICE ? (ReferenceMode)0xFF
-            : svt_aom_is_incomp_mg_frame(pcs)                ? SINGLE_REFERENCE
+        : svt_aom_is_incomp_mg_frame(pcs)                    ? SINGLE_REFERENCE
                                                              : REFERENCE_MODE_SELECT;
 
     pcs->av1_cm->mi_cols = pcs->aligned_width >> MI_SIZE_LOG2;
@@ -4945,9 +4993,10 @@ static void init_pic_settings(SequenceControlSet* scs, PictureParentControlSet* 
     const OrderHintInfo* const order_hint_info = &pcs->scs->seq_header.order_hint_info;
     uint32_t*                  ref_order_hint  = pcs->ref_order_hint;
     for (uint8_t i = 0; i < INTER_REFS_PER_FRAME; ++i) {
-        ref_order_hint[i] = pcs->av1_ref_signal.ref_poc_array[i] % (uint64_t)(1 << (order_hint_info->order_hint_bits));
+        ref_order_hint[i] = (uint32_t)(pcs->av1_ref_signal.ref_poc_array[i] %
+                                       (uint64_t)(1 << (order_hint_info->order_hint_bits)));
     }
-    pcs->cur_order_hint = pcs->picture_number % (uint64_t)(1 << (order_hint_info->order_hint_bits));
+    pcs->cur_order_hint = (uint32_t)(pcs->picture_number % (uint64_t)(1 << (order_hint_info->order_hint_bits)));
 
     set_ref_frame_sign_bias(scs, pcs);
 
@@ -5201,6 +5250,14 @@ static void process_pics(SequenceControlSet* scs, PictureDecisionContext* ctx) {
 // update the DPB stored in the PD context
 static void update_dpb(PictureParentControlSet* pcs, PictureDecisionContext* ctx) {
     Av1RpsNode* av1_rps = &pcs->av1_ref_signal;
+    // Snapshot each slot's frame_id before refresh overwrites it: the header
+    // writer cannot see ctx->dpb and needs these to emit per-ref
+    // delta_frame_id.
+    if (pcs->scs->seq_header.frame_id_numbers_present_flag) {
+        for (int i = 0; i < REF_FRAMES; i++) {
+            pcs->frm_hdr.ref_frame_id[i] = svt_aom_frame_id_from_pic_num(ctx->dpb[i].picture_number);
+        }
+    }
     if (av1_rps->refresh_frame_mask) {
         for (int i = 0; i < REF_FRAMES; i++) {
             if ((av1_rps->refresh_frame_mask >> i) & 1) {
@@ -5426,9 +5483,7 @@ EbErrorType svt_aom_picture_decision_kernel_iter(void* context) {
         pcs->tpl_group_size                 = 0;
         if (pcs->picture_number == 0) {
             ctx->prev_delayed_intra = NULL;
-        }
-        if (pcs->picture_number == 0) {
-            ctx->sframe_hier_lvls = scs->static_config.hierarchical_levels;
+            ctx->sframe_hier_lvls   = scs->static_config.hierarchical_levels;
         }
 
         release_prev_picture_from_reorder_queue(enc_ctx);
@@ -5755,13 +5810,13 @@ EbErrorType svt_aom_picture_decision_kernel_iter(void* context) {
     return EB_ErrorNone;
 }
 
-void* svt_aom_picture_decision_kernel(void* input_ptr) {
+THREAD_FUNC_RETURN svt_aom_picture_decision_kernel(void* input_ptr) {
     EbThreadContext* thread_ctx = (EbThreadContext*)input_ptr;
     for (;;) {
         EbErrorType err = svt_aom_picture_decision_kernel_iter(thread_ctx->priv);
         if (err == EB_NoErrorFifoShutdown) {
-            return NULL;
+            return 0;
         }
     }
-    return NULL;
+    return 0;
 }
