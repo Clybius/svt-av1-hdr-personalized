@@ -39,12 +39,16 @@ factor for every 16x16 block of the frame:
 1. **Activity measure.** Without the alt tune, the per-16x16 variance is the
    mean of the four contained 8x8 per-pixel variances
    (`svt_aom_get_perpixel_variance`). With the alt tune, a perceptual variance
-   (`svt_aom_get_perceptual_perpixel_variance`) is used instead, computed on
-   4x4, 8x8 and 16x16 blocks and combined with the fixed weights
-   $\tfrac{1}{16} : \tfrac{1}{8} : \tfrac{1}{4}$:
-   a mid-grey (mean 128) parabolic weight boosts variance of mid-tone content,
-   making the encoder treat mid-tone texture as more complex. Both measures
-   operate on the encoder's 8-bit analysis picture (`enhanced_pic`).
+   (`svt_aom_get_perceptual_perpixel_variance`, using exact single-pass
+   `double` mean/variance in `svt_aom_get_mean_and_perpixel_variance`) is used
+   instead, averaged per scale over 4x4, 8x8 and 16x16 blocks and combined with
+   fixed weights $`0.25 : 0.50 : 0.25`$ (on partial edge blocks where the full
+   16x16 block extends past frame bounds, the 16x16 term is skipped and the
+   remaining weights renormalize over `0.75`):
+   a parabolic mid-grey (mean 128) weight $`w \in [0, 1]`$ divides the block
+   variance by $`1.0 + 0.5 w`$, reducing effective masking variance by up to
+   ~33% in mid-tones so the encoder assigns them lower lambda (more bits). Both
+   measures operate on the encoder's 8-bit analysis picture (`enhanced_pic`).
 2. **Exponential curve.** The activity $`v`$ is mapped through
 
    $`f(v) = a\,(1 - e^{b v}) + c, \quad a = 67.035434,\; b = -0.0021489,\; c = 17.492222`$
@@ -69,9 +73,9 @@ $`f_{norm} = \frac{f - c}{a} \in [0, 1]`$
 
 $`\log_2(\mathrm{factor}) = 2.0 \cdot (f_{norm} - 0.5)`$
 
-$`\log_2(\mathrm{factor}) = \mathrm{CLIP}(-2.0,\, 2.0,\; \log_2(\mathrm{factor}))`$
+$`\log_2(\mathrm{factor}) = \mathrm{CLIP}(-2.0,\, 0.5,\; \log_2(\mathrm{factor}))`$
 
-$`\mathrm{factor} = 2^{\log_2(\mathrm{factor})} \in [0.25, 4.0]`$
+$`\mathrm{factor} = 2^{\log_2(\mathrm{factor})} \in [0.25, \sqrt{2}]`$
 
 The reference point 0.5 corresponds to the curve midpoint $`c + a/2 \approx
 51.0`$: mid-activity content maps to factor 1, flat blocks to factors below 1
@@ -161,13 +165,12 @@ the frame:
 - **Flat block** ($`f_{norm} < 0.5`$): factor < 1, lambda down, bits up.
 - **Mid-activity block** ($`f_{norm} \approx 0.5`$): factor ≈ 1.
 - **Busy block** ($`f_{norm} > 0.5`$): factor > 1, lambda up, bits down.
-- **Frame level**: because the alt perceptual variance boosts mid-tone
-  activity (up to ~2x, src_ops_process.c), curve inputs are inflated at
-  mid-tones and $`f`$ clusters near the curve ceiling, so $`f_{norm}`$ skews
-  above 0.5 and the average factor is typically above 1. The alt tune
-  therefore tends to *reduce* per-frame bitrate at fixed CRF relative to a
-  normalized reference; rate control absorbs the per-frame deviation at the QP
-  level, and the clamp bounds the systematic deviation to `[0.25, 4.0]`.
+- **Frame level**: because the alt perceptual variance *reduces* effective
+  masking variance at mid-tones (by up to $`1/1.5`$, src_ops_process.c),
+  mid-tone blocks shift toward lower $`f_{norm}`$ (lower lambda, more bits)
+  rather than saturating near the curve ceiling. The clamp (`min_log2 = -2.0`,
+  `max_log2 = 0.5`) bounds worst-case lambda swings to $`[0.25, \sqrt{2}]`$,
+  and rate control absorbs any frame-level deviation at the QP level.
 
 ## Interaction with Rate Control
 
@@ -207,11 +210,12 @@ The per-block factor is clamped in the log domain in
 `aom_av1_set_mb_ssim_rdmult_scaling` after the fixed-reference mapping:
 
 ```c
-log2_factor = CLIP3(-2.0, 2.0, log2_factor);
+log2_factor = CLIP3(-2.0, 0.5, log2_factor);
 ```
 
 Because the consumption-side aggregation is a geometric mean of clamped
-factors, the aggregated block multiplier is also bounded by `[0.25, 4.0]`;
+factors, the aggregated block multiplier is also bounded by
+`[0.25, 1.4142]` ($`[2^{-2.0}, 2^{0.5}]`$);
 no separate clamp is needed at the consumption site. The clamp engages only
 for extreme activity (flat content at the curve floor, or texture/grain at the
 ceiling) and bounds worst-case lambda swings.
